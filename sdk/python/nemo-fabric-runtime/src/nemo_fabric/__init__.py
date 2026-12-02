@@ -6,6 +6,8 @@
 from nemo_fabric.client import Fabric
 from nemo_fabric.check import CheckReport, CheckRequest
 from nemo_fabric.capabilities import AdapterCapabilityProfile
+from nemo_fabric.capabilities import AdapterCompatibilityIssue
+from nemo_fabric.capabilities import AdapterInspection
 from nemo_fabric.capabilities import inspect_adapter
 from nemo_fabric.errors import FabricCapabilityError
 from nemo_fabric.errors import FabricConfigError
@@ -43,8 +45,11 @@ from nemo_fabric.models import RelayS3StorageConfig
 from nemo_fabric.models import RunRequest
 from nemo_fabric.models import SystemStatsConfig
 from nemo_fabric.models import SystemStatsSamplingConfig
+from nemo_fabric.models import ResponseLimits
 from nemo_fabric.models import RuntimeConfig
+from nemo_fabric.models import BundledSkills
 from nemo_fabric.models import SkillConfig
+from nemo_fabric.models import SkillDirectory
 from nemo_fabric.models import TelemetryConfig
 from nemo_fabric.models import TelemetryProviderConfig
 from nemo_fabric.models import ToolsConfig
@@ -57,6 +62,7 @@ from nemo_fabric.service import Service
 from nemo_fabric.service import ServiceStatus
 from nemo_fabric.streaming import InvokeStream
 from nemo_fabric.types import AdapterInfo
+from nemo_fabric.types import SessionRef
 from nemo_fabric.types import ArtifactManifest
 from nemo_fabric.types import ArtifactRef
 from nemo_fabric.types import DoctorCheck
@@ -83,15 +89,19 @@ from nemo_fabric.types import RunResult
 from nemo_fabric.types import RunUsage
 from nemo_fabric.types import RuntimeCapabilities
 from nemo_fabric.types import RuntimeHandle
+from nemo_fabric.types import RuntimeStatusReport
 from nemo_fabric.types import RuntimeResourceSnapshot
 from nemo_fabric.types import ServiceHandle
 from nemo_fabric.types import ServiceReference
 from nemo_fabric.types import TelemetryRef
 
 __all__ = [
+    "SessionRef",
     "CheckReport",
     "CheckRequest",
     "AdapterCapabilityProfile",
+    "AdapterCompatibilityIssue",
+    "AdapterInspection",
     "AdapterInfo",
     "ArtifactManifest",
     "ArtifactRef",
@@ -156,10 +166,12 @@ __all__ = [
     "RunUsage",
     "RuntimeCapabilities",
     "RuntimeHandle",
+    "RuntimeStatusReport",
     "RuntimeResourceSnapshot",
     "SystemStatsConfig",
     "SystemStatsSamplingConfig",
     "RuntimeConfig",
+    "ResponseLimits",
     "Runtime",
     "RuntimeStatus",
     "Service",
@@ -167,6 +179,8 @@ __all__ = [
     "ServiceReference",
     "ServiceStatus",
     "SkillConfig",
+    "SkillDirectory",
+    "BundledSkills",
     "TelemetryConfig",
     "TelemetryProviderConfig",
     "TelemetryRef",

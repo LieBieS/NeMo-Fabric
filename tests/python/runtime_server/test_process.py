@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -97,7 +98,9 @@ async def test_server_check_command_process_is_independent_of_agents(
                 assert response["result"]["server"] == {"state": "responding"}
                 assert response["result"]["runtime"] is None
                 assert "PRIVATE" not in json.dumps(response)
-            assert second["result"]["completed_at"] > first["result"]["completed_at"]
+            assert datetime.fromisoformat(
+                second["result"]["completed_at"]
+            ) > datetime.fromisoformat(first["result"]["completed_at"])
             assert retained.read_text() == "KEEP"
             if busy:
                 assert invocation.returncode is None
@@ -329,7 +332,7 @@ async def test_busy_shutdown_and_timeout_keep_sandbox_owned(
             if shutdown_mode == "invoke_timeout":
                 invoke_stdout, _ = await asyncio.wait_for(invocation.communicate(), 5)
                 assert invocation.returncode == 1
-                assert json.loads(invoke_stdout)["error"]["code"] == "invoke_failed"
+                assert json.loads(invoke_stdout)["error"]["code"] == "timeout"
                 with pytest.raises(ProcessLookupError):
                     os.kill(pid, 0)
                 # Native timeout teardown now terminates the adapter's tree,

@@ -10,6 +10,7 @@ forwarding, artifacts, and uncertain command results.
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -84,6 +85,38 @@ def remote_config_fixture(tmp_path, monkeypatch):
     )
 
 
+async def test_remote_retained_runtime_can_start_without_a_native_session(
+    remote_config, tmp_path
+):
+    descriptor_path = tmp_path / "task/echo.fabric-adapter.json"
+    descriptor = json.loads(descriptor_path.read_text())
+    descriptor["config"]["accepts"] = ["runtime.keep_state"]
+    descriptor["capabilities"]["session_resume"] = True
+    descriptor_path.write_text(json.dumps(descriptor))
+    remote_config.runtime.keep_state = True
+    fabric = Fabric()
+    environment = await fabric.attach_environment(
+        remote_config,
+        EnvironmentReference.from_mapping(
+            {
+                "provider": "openshell",
+                "resource": {
+                    "sandbox_name": "echo",
+                    "sandbox_id": remote_config.environment.connection["sandbox_id"],
+                },
+            }
+        ),
+    )
+    try:
+        async with await fabric.start_runtime_in(remote_config, environment) as runtime:
+            assert runtime.session_ref is None
+            result = await runtime.invoke(input="A fresh native-only runtime.")
+            assert result.status == "succeeded"
+            assert result.session_ref is None
+    finally:
+        await fabric.release_environment(environment)
+
+
 async def test_real_task_sdk_retains_state_and_collects_declared_artifacts(
     remote_config, tmp_path
 ):
@@ -137,6 +170,12 @@ async def test_real_task_sdk_retains_state_and_collects_declared_artifacts(
             for record in records
             if record["frame"]["operation"] == "runtime_command"
         ]
+        assert commands[0]["frame"]["command"]["operation"] == "check"
+        commands = [
+            record
+            for record in commands
+            if record["frame"]["command"]["operation"] != "check"
+        ]
         assert commands[0]["output"]["value"]["runtime_id"] == runtime.runtime_id
         task_config = commands[0]["frame"]["command"]["config"]
         assert task_config["environment"]["provider"] == "local"
@@ -163,6 +202,86 @@ async def test_real_task_sdk_retains_state_and_collects_declared_artifacts(
     finally:
         await restarted.stop()
         await fabric.release_environment(rebound)
+
+
+@pytest.mark.parametrize(
+    "initial_state", ["unavailable", "stopping", "unknown", "malformed"]
+)
+async def test_start_waits_for_a_passing_server_check(
+    remote_config, tmp_path, initial_state
+):
+    os.environ["FABRIC_TEST_SERVER_SEQUENCE"] = json.dumps(
+        [initial_state, "responding"]
+    )
+    fabric = Fabric()
+    environment = await fabric.attach_environment(
+        remote_config,
+        EnvironmentReference.from_mapping(
+            {"provider": "openshell", "resource": {"sandbox_name": "echo"}}
+        ),
+    )
+    runtime = await fabric.start_runtime_in(remote_config, environment)
+    try:
+        records = [
+            json.loads(line)
+            for line in (tmp_path / "provider.jsonl").read_text().splitlines()
+        ]
+        commands = [
+            record
+            for record in records
+            if record["frame"]["operation"] == "runtime_command"
+        ]
+        assert [record["frame"]["command"]["operation"] for record in commands] == [
+            "check",
+            "check",
+            "start",
+        ]
+        for record in commands[:2]:
+            command = record["frame"]["command"]
+            assert set(command) == {"operation", "timeout_seconds"}
+            assert 0 < command["timeout_seconds"] <= 105
+        assert (
+            commands[1]["frame"]["command"]["timeout_seconds"]
+            < commands[0]["frame"]["command"]["timeout_seconds"]
+        )
+        assert commands[1]["output"]["value"]["outcome"] == "passed"
+        assert commands[2]["frame"]["timeout_seconds"] == 105
+    finally:
+        await runtime.stop()
+        await fabric.release_environment(environment)
+
+
+async def test_start_accepts_a_slow_server_check(remote_config, tmp_path, monkeypatch):
+    delay_seconds = 3.25
+    monkeypatch.setenv("FABRIC_TEST_SERVER_DELAY_SECONDS", str(delay_seconds))
+    fabric = Fabric()
+    environment = await fabric.attach_environment(
+        remote_config,
+        EnvironmentReference.from_mapping(
+            {"provider": "openshell", "resource": {"sandbox_name": "echo"}}
+        ),
+    )
+    runtime = await fabric.start_runtime_in(remote_config, environment)
+    try:
+        records = [
+            json.loads(line)
+            for line in (tmp_path / "provider.jsonl").read_text().splitlines()
+        ]
+        commands = [
+            record["frame"]
+            for record in records
+            if record["frame"]["operation"] == "runtime_command"
+        ]
+        assert [frame["command"]["operation"] for frame in commands] == [
+            "check",
+            "start",
+        ]
+        check_budget = commands[0]["command"]["timeout_seconds"]
+        assert delay_seconds < check_budget <= 105
+        assert commands[1]["timeout_seconds"] == 105
+    finally:
+        await runtime.stop()
+        await fabric.release_environment(environment)
 
 
 @pytest.mark.parametrize("partial", [None, {"partial": "review"}])
@@ -545,3 +664,122 @@ async def test_disabled_provenance_crosses_the_real_guest_sdk_dispatch(
         capture_result("disabled-sandbox", result)
     finally:
         await fabric.release_environment(environment)
+
+
+@pytest.mark.parametrize("timeout", [None, 900.25])
+async def test_invocation_timeout_is_preserved_without_a_provider_cap(
+    remote_config, tmp_path, timeout
+):
+    remote_config.runtime.timeout_seconds = timeout
+    fabric = Fabric()
+    environment = await fabric.attach_environment(
+        remote_config,
+        EnvironmentReference.from_mapping(
+            {
+                "provider": "openshell",
+                "resource": {
+                    "sandbox_name": "echo",
+                    "sandbox_id": remote_config.environment.connection["sandbox_id"],
+                },
+            }
+        ),
+    )
+    try:
+        async with await fabric.start_runtime_in(remote_config, environment) as runtime:
+            result = await runtime.invoke(input="deadline")
+            assert result.status == "succeeded"
+    finally:
+        await fabric.release_environment(environment)
+    frames = [
+        json.loads(line)["frame"]
+        for line in (tmp_path / "provider.jsonl").read_text().splitlines()
+    ]
+    commands = [frame for frame in frames if frame["operation"] == "runtime_command"]
+    start = next(
+        frame for frame in commands if frame["command"]["operation"] == "start"
+    )
+    assert start["command"]["config"]["runtime"].get("timeout_seconds") == timeout
+    invoke = next(
+        frame for frame in commands if frame["command"]["operation"] == "invoke"
+    )
+    assert invoke["timeout_seconds"] == (916 if timeout else None)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
+def test_invalid_invocation_timeouts_are_rejected(timeout):
+    with pytest.raises(ValueError):
+        RuntimeConfig(timeout_seconds=timeout)
+
+
+async def test_collection_limit_preserves_failed_result_and_active_runtime(
+    remote_config, tmp_path, monkeypatch
+):
+    configured = 1024 * 1024
+    monkeypatch.setenv(
+        "FABRIC_TEST_ARTIFACT_LIMIT",
+        json.dumps(
+            dict(
+                limit="max_artifact_file_bytes",
+                configured=configured,
+                observed=configured + 1,
+                asset="echo.json",
+            )
+        ),
+    )
+    fabric = Fabric()
+    environment = await fabric.attach_environment(
+        remote_config,
+        EnvironmentReference.from_mapping(
+            {
+                "provider": "openshell",
+                "resource": {
+                    "sandbox_name": "echo",
+                    "sandbox_id": remote_config.environment.connection["sandbox_id"],
+                },
+            }
+        ),
+    )
+    runtime = await fabric.start_runtime_in(remote_config, environment)
+    try:
+        await runtime.invoke(input="first")
+        result = await runtime.invoke(input="second")
+        assert result.status == "failed"
+        assert result.error.code == "response_limit_exceeded"
+        assert result.error.metadata == dict(
+            limit="max_artifact_file_bytes",
+            configured=configured,
+            observed=configured + 1,
+            asset="echo.json",
+        )
+        assert result.output is None
+        assert not result.artifacts.artifacts
+        assert not list((tmp_path / "host-artifacts").rglob("echo.json"))
+        assert (await runtime.invoke(input="third")).status == "succeeded"
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.parametrize(
+    "fault", ["unexpected_session_start", "unexpected_session_result"]
+)
+async def test_remote_session_identity_cannot_be_added_to_a_legacy_runtime(
+    remote_config, monkeypatch, fault
+):
+    monkeypatch.setenv("FABRIC_TEST_PROVIDER_FAULT", fault)
+    fabric = Fabric()
+    environment = await fabric.attach_environment(
+        remote_config,
+        EnvironmentReference.from_mapping(
+            {"provider": "openshell", "resource": {"sandbox_name": "echo"}}
+        ),
+    )
+    if fault == "unexpected_session_start":
+        with pytest.raises(FabricRuntimeError):
+            await fabric.start_runtime_in(remote_config, environment)
+    else:
+        runtime = await fabric.start_runtime_in(remote_config, environment)
+        try:
+            with pytest.raises(FabricRuntimeError):
+                await runtime.invoke(input="Check the bound session.")
+        finally:
+            await runtime.stop()

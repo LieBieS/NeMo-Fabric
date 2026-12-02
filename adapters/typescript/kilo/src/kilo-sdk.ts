@@ -445,14 +445,14 @@ class KiloSdkSessionHandle implements KiloSessionHandle {
         outcome: "failed",
         activity: "stopped",
       };
-    if (!this.server.isAlive())
-      return {
-        outcome: "failed",
-        reason_code: "agent_exited",
-        activity: "stopped",
-        source: "fabric.adapter.liveness",
-        observed_at: new Date().toISOString(),
-      };
+    const exited = (): AdapterCheckResult => ({
+      outcome: "failed",
+      reason_code: "agent_exited",
+      activity: "stopped",
+      source: "fabric.adapter.liveness",
+      observed_at: new Date().toISOString(),
+    });
+    if (!this.server.isAlive()) return exited();
     if (level === "live")
       return {
         outcome: "passed",
@@ -476,8 +476,16 @@ class KiloSdkSessionHandle implements KiloSessionHandle {
               options,
             )
           : await this.client.global.health(options);
-      if (this.stopped || !this.server.isAlive())
+      if (this.stopped) return unobservedHealth("observation_changed");
+      if (
+        level === "active" &&
+        isRecord(response.data) &&
+        typeof response.data.id === "string" &&
+        response.data.id.length > 0 &&
+        response.data.id !== this.id
+      )
         return unobservedHealth("observation_changed");
+      if (!this.server.isAlive()) return exited();
       if (!isRecord(response.data)) return unobservedHealth("probe_error");
       if (level === "active" && response.data.id !== this.id)
         return unobservedHealth("observation_changed");
@@ -506,13 +514,9 @@ class KiloSdkSessionHandle implements KiloSessionHandle {
         observed_at: new Date().toISOString(),
       };
     } catch {
-      return unobservedHealth(
-        this.stopped || !this.server.isAlive()
-          ? "observation_changed"
-          : signal.aborted
-            ? "probe_timeout"
-            : "probe_error",
-      );
+      if (this.stopped) return unobservedHealth("observation_changed");
+      if (!this.server.isAlive()) return exited();
+      return unobservedHealth(signal.aborted ? "probe_timeout" : "probe_error");
     } finally {
       this.healthPending = false;
     }
@@ -607,7 +611,15 @@ class KiloSdkSessionHandle implements KiloSessionHandle {
     } catch {
       if (timedOut) {
         await abortPromise;
-        throw new LifecycleError("kilo_prompt_timeout", "Timed out while waiting for Kilo Code to complete the prompt", {retryable: false});
+        throw new LifecycleError(
+          "timeout",
+          `Kilo adapter invocation timed out after ${this.promptTimeoutMs / 1000} seconds`,
+          {metadata: {
+            owner: "adapter",
+            timeout_seconds: this.promptTimeoutMs / 1000,
+            cause_code: "kilo_prompt_timeout",
+          }},
+        );
       }
       throw new LifecycleError("kilo_session_failed", "Kilo Code session communication failed", {retryable: false});
     } finally {

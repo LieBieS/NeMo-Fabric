@@ -12,20 +12,29 @@ LangGraph checkpointer across ordered invocations.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
+import importlib
 import inspect
 import json
 import math
 import os
+import pkgutil
+import re
+import sys
 import uuid
+from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Iterable
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any
 from typing import NamedTuple
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
 from langgraph.types import StateSnapshot
 from nemo_fabric_adapter_contract.models import AgentConfig
@@ -39,13 +48,25 @@ from nemo_fabric_adapter_contract.models import AgentUsage
 from nemo_fabric_adapter_contract.models import RuntimeContext
 from nemo_fabric_adapters.common import instructions as common_instructions
 from nemo_fabric_adapters.common import lifecycle
+from nemo_fabric_adapters.common import mcp_availability
+from nemo_fabric_adapters.common import mcp_service_account
 import nemo_fabric_adapters.common.utils as common_utils
+from nemo_fabric_adapters.deepagents import skills as skill_mounts
+from pydantic import ValidationError
 
 HARNESS = "deepagents"
 # Providers we serve through the OpenAI-compatible ``ChatOpenAI`` client.
 OPENAI_COMPATIBLE_PROVIDERS = {"nvidia", "openai", "openai-compatible"}
 # MCP transports langchain-mcp-adapters accepts (after normalization).
 VALID_MCP_TRANSPORTS = {"stdio", "sse", "streamable_http", "websocket"}
+# Upper bound on listing one MCP server's tools at startup. Unreachable servers
+# usually fail fast; this bounds a server that accepts the connection but never
+# answers, so it is reported as unavailable instead of stalling startup.
+MCP_DISCOVERY_TIMEOUT_SECONDS = 60.0
+# How long a timed-out discovery may spend cleaning up its connection before
+# startup moves on. Transport cleanup (for example a streamable HTTP session
+# DELETE) can otherwise hold startup well past the discovery timeout.
+MCP_DISCOVERY_CANCEL_GRACE_SECONDS = 5.0
 # create_deep_agent arguments Fabric derives from normalized config; the
 # harness.settings.deepagents passthrough must not override them (doing so would
 # bypass the normalized model config, MCP tool resolution, workspace confinement,
@@ -66,7 +87,37 @@ FABRIC_OWNED_AGENT_KEYS = frozenset(
 # through harness.settings.deepagents. Executable objects (AgentMiddleware, BaseTool,
 # Python callables) cannot cross the SDK->JSON->payload boundary and are excluded.
 DEEPAGENTS_PASSTHROUGH_KEYS = frozenset({"subagents", "interrupt_on"})
-DEEPAGENTS_ADAPTER_SETTING_KEYS = frozenset({"backend"})
+# Adapter-owned settings: validated here and never forwarded verbatim. ``middleware``
+# names installed AgentMiddleware classes that the adapter imports and orders itself.
+DEEPAGENTS_ADAPTER_SETTING_KEYS = frozenset({"backend", "middleware"})
+# The only tools.definitions kind this adapter resolves.
+PYTHON_TOOL_KIND = "python"
+# ``package.module:attribute``: an importable module path and one attribute name.
+PYTHON_REF_PATTERN = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$"
+)
+# Deep Agents built-in tool names. A custom tool may not reuse one: tools.enabled and
+# tools.blocked match by name, so a duplicate would make the policy ambiguous.
+DEEPAGENTS_BUILTIN_TOOL_NAMES = frozenset(
+    {
+        "ls",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "delete",
+        "glob",
+        "grep",
+        "execute",
+        "task",
+        "write_todos",
+        # Asynchronous subagent tools.
+        "start_async_task",
+        "check_async_task",
+        "update_async_task",
+        "cancel_async_task",
+        "list_async_tasks",
+    }
+)
 # Appended to the fault that poisoned Relay's scope stack, and then reported on every
 # later turn of the same runtime so none of them can look telemetry-clean. Deliberately
 # does not claim later turns are untraced: the Relay middleware is attached to the
@@ -97,8 +148,20 @@ class ToolGateMiddleware(AgentMiddleware):  # type: ignore[misc]
         self._is_blocked = is_blocked
         self._message = message
 
-    def _blocked(self, request: Any) -> ToolMessage:
-        name = request.tool_call.get("name")
+    def _blocked_name(self, request: Any) -> str | None:
+        """Return the blocked name, checking both the call and the tool it runs.
+
+        Middleware can swap ``request.tool`` while keeping the call name, so the
+        tool that will actually execute is checked too.
+        """
+
+        names = [request.tool_call.get("name")]
+        tool = getattr(request, "tool", None)
+        if tool is not None:
+            names.append(getattr(tool, "name", None))
+        return next((name for name in names if self._is_blocked(name)), None)
+
+    def _blocked(self, request: Any, name: str) -> ToolMessage:
         return ToolMessage(
             content=self._message(name),
             tool_call_id=request.tool_call.get("id", ""),
@@ -106,14 +169,18 @@ class ToolGateMiddleware(AgentMiddleware):  # type: ignore[misc]
         )
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
-        if self._is_blocked(request.tool_call.get("name")):
-            return self._blocked(request)
+        if (name := self._blocked_name(request)) is not None:
+            return self._blocked(request, name)
         return await handler(request)
 
     def wrap_tool_call(self, request: Any, handler: Any) -> Any:
-        if self._is_blocked(request.tool_call.get("name")):
-            return self._blocked(request)
+        if (name := self._blocked_name(request)) is not None:
+            return self._blocked(request, name)
         return handler(request)
+
+
+class ToolEntryGateMiddleware(ToolGateMiddleware):
+    """Apply the tool policy before custom middleware can run a tool itself."""
 
 
 def resolve_api_key_env(model_config: AgentModelConfig) -> str:
@@ -302,12 +369,25 @@ def _local_shell_backend(**kwargs: Any) -> Any:
     return WorkspaceLocalShellBackend(**kwargs)
 
 
+def _workspace_root(runtime_context: RuntimeContext, base_dir: str) -> Path | None:
+    workspace = runtime_context.environment.workspace
+    if not workspace:
+        return None
+    root = Path(str(workspace))
+    return root if root.is_absolute() else Path(base_dir) / root
+
+
 def resolve_backend(
     runtime_context: RuntimeContext,
     base_dir: str,
     backend_config: dict[str, Any] | None = None,
+    withheld_env: Iterable[str] = (),
 ) -> Any:
-    """Resolve the adapter-owned backend selection and root directory."""
+    """Resolve the adapter-owned backend selection and root directory.
+
+    Variables named in ``withheld_env``, such as MCP client secrets, are kept
+    out of the local shell's environment so agent commands cannot read them.
+    """
 
     workspace = runtime_context.environment.workspace
     if backend_config is not None and not workspace:
@@ -316,17 +396,20 @@ def resolve_backend(
             "environment.workspace so host shell execution is never rooted at the "
             "NeMo Fabric base directory."
         )
-    if not workspace:
+    root = _workspace_root(runtime_context, base_dir)
+    if root is None:
         return None
-    root = Path(str(workspace))
-    if not root.is_absolute():
-        root = Path(base_dir) / root
 
     if backend_config is not None:
+        withheld = set(withheld_env)
         return _local_shell_backend(
             root_dir=str(root),
             virtual_mode=True,
-            env=dict(runtime_context.environment.env),
+            env={
+                key: value
+                for key, value in runtime_context.environment.env.items()
+                if key not in withheld
+            },
             inherit_env=False,
         )
 
@@ -337,11 +420,20 @@ def resolve_backend(
     return FilesystemBackend(root_dir=str(root), virtual_mode=True)
 
 
-async def resolve_tools(config: AgentConfig) -> list[Any] | None:
-    """Resolve Fabric MCP servers into Deep Agents tools."""
+async def resolve_tools(
+    config: AgentConfig,
+    unavailable_mcp_servers: list[dict[str, str]] | None = None,
+) -> list[Any] | None:
+    """Resolve Fabric MCP servers into Deep Agents tools.
 
-    tools = await _mcp_tools(config)
-    return tools or None
+    Servers skipped as unavailable are appended to ``unavailable_mcp_servers``
+    when a list is supplied.
+    """
+
+    resolution = await resolve_mcp_tools(config)
+    if unavailable_mcp_servers is not None:
+        unavailable_mcp_servers.extend(resolution.unavailable)
+    return resolution.tools or None
 
 
 def _blocked_tool_names(config: AgentConfig) -> set[str]:
@@ -354,17 +446,26 @@ def _enabled_tool_names(config: AgentConfig) -> set[str] | None:
 
 
 def _tool_gate_middleware(
-    is_blocked: Callable[[Any], bool], message: Callable[[Any], str]
+    is_blocked: Callable[[Any], bool],
+    message: Callable[[Any], str],
+    gate: type[ToolGateMiddleware] = ToolGateMiddleware,
 ) -> ToolGateMiddleware:
-    return ToolGateMiddleware(is_blocked, message)
+    return gate(is_blocked, message)
 
 
-def tool_policy_middleware(enabled: set[str] | None, blocked: set[str]) -> Any:
-    """Enforce tool selection and blocking across the full tool surface."""
+def tool_policy_middleware(
+    enabled: set[str] | None, blocked: set[str], *, entry: bool = False
+) -> Any:
+    """Enforce tool selection and blocking across the full tool surface.
+
+    ``entry`` builds the check that runs before custom middleware; it has its own
+    middleware name because LangChain rejects two middleware with the same name.
+    """
 
     return _tool_gate_middleware(
         lambda name: name in blocked or (enabled is not None and name not in enabled),
         lambda name: f"Tool '{name}' is blocked by the configured tools policy.",
+        ToolEntryGateMiddleware if entry else ToolGateMiddleware,
     )
 
 
@@ -372,25 +473,412 @@ def _interrupt_is_enabled(policy: Any) -> bool:
     return policy is True or isinstance(policy, dict)
 
 
-def resolve_skills(config: AgentConfig) -> list[str] | None:
-    """Map Fabric skill paths onto the Deep Agents ``skills`` sources."""
+def resolve_skills(
+    config: AgentConfig,
+    runtime_context: RuntimeContext,
+    base_dir: str,
+    backend: Any,
+    skills_report: list[dict[str, Any]] | None = None,
+) -> tuple[list[str] | None, Any]:
+    """Make the configured skills readable by Deep Agents.
 
-    skills = [str(path) for path in (config.skills.paths if config.skills else [])]
-    return skills or None
+    Returns the Deep Agents ``skills`` sources and the backend to use. The
+    skill folders are resolved in the task environment, which the backend
+    (confined to the workspace) cannot read directly, so each entry's skills
+    are routed into the backend at their own paths. The ``output.skills``
+    report is appended to ``skills_report`` when a list is supplied.
+    """
+
+    mounts = skill_mounts.plan_skills(
+        config.skills, _workspace_root(runtime_context, base_dir)
+    )
+    mounts.warn()
+    if skills_report is not None and (report := mounts.report()):
+        skills_report.append(report)
+    return mounts.sources or None, skill_mounts.mounted_backend(backend, mounts)
 
 
-async def _mcp_tools(config: AgentConfig) -> list[Any]:
+# --- custom Python tools and middleware --------------------------------------
+
+
+def _import_ref(ref: Any, field: str) -> Any:
+    """Return the object a ``package.module:attribute`` ref names, without calling it.
+
+    Only code already installed in the adapter environment is importable; NeMo Fabric
+    never fetches or installs it.
+    """
+
+    if not isinstance(ref, str) or not PYTHON_REF_PATTERN.fullmatch(ref):
+        raise AdapterConfigError(
+            f"{field}.ref must have the form 'package.module:attribute', not {ref!r}."
+        )
+    module_name, attribute = ref.split(":")
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError as error:
+        raise AdapterConfigError(
+            f"{field}: cannot import module '{module_name}' ({error}); install the "
+            "package that provides it in the adapter environment."
+        ) from error
+    except Exception as error:
+        raise AdapterConfigError(
+            f"{field}: importing module '{module_name}' failed: {_error_text(error)}"
+        ) from error
+    try:
+        return getattr(module, attribute)
+    except AttributeError as error:
+        raise AdapterConfigError(
+            f"{field}: module '{module_name}' has no attribute '{attribute}'."
+        ) from error
+
+
+def _construct(cls: type, settings: Any, field: str, ref: str) -> Any:
+    if not isinstance(settings, dict):
+        raise AdapterConfigError(
+            f"{field}.settings must be a mapping of constructor arguments."
+        )
+    try:
+        return cls(**settings)
+    except ValidationError as error:
+        details = "; ".join(
+            f"{'.'.join(str(part) for part in item['loc']) or 'settings'}: {item['msg']}"
+            for item in error.errors()
+        )
+        raise AdapterConfigError(
+            f"{field}: invalid settings for {ref}: {details}"
+        ) from error
+    except (TypeError, ValueError) as error:
+        raise AdapterConfigError(
+            f"{field}: invalid settings for {ref}: {_error_text(error)}"
+        ) from error
+
+
+def _describe(value: Any) -> str:
+    if isinstance(value, type):
+        return f"the class {value.__module__}.{value.__qualname__}"
+    return f"a {type(value).__name__}"
+
+
+def resolve_custom_tools(config: AgentConfig) -> list[BaseTool]:
+    """Resolve ``tools.definitions`` into LangChain tools.
+
+    A ref names either a ``BaseTool`` instance, used as is, or a ``BaseTool``
+    subclass, constructed with the definition's ``settings``. Any other object is
+    rejected without being called. Each tool's name must equal its definition key so
+    ``tools.enabled`` and ``tools.blocked`` refer to it unambiguously.
+    """
+
+    definitions = config.tools.definitions if config.tools is not None else {}
+    tools: list[BaseTool] = []
+    for name, definition in definitions.items():
+        field = f"tools.definitions.{name}"
+        if definition.kind != PYTHON_TOOL_KIND:
+            raise AdapterConfigError(
+                f"{field}.kind must be '{PYTHON_TOOL_KIND}', not {definition.kind!r}."
+            )
+        target = _import_ref(definition.ref, field)
+        if isinstance(target, BaseTool):
+            if definition.settings:
+                raise AdapterConfigError(
+                    f"{field}: {definition.ref} is a ready-made tool and takes no "
+                    "settings; remove settings or reference a BaseTool subclass."
+                )
+            tool = target
+        elif isinstance(target, type) and issubclass(target, BaseTool):
+            tool = _construct(target, definition.settings, field, definition.ref)
+        else:
+            raise AdapterConfigError(
+                f"{field}: {definition.ref} is {_describe(target)}, not a LangChain "
+                "BaseTool instance or subclass; it was not called."
+            )
+        if tool.name != name:
+            raise AdapterConfigError(
+                f"{field}: {definition.ref} builds a tool named '{tool.name}'; the "
+                f"definition key must match it ('{tool.name}')."
+            )
+        if name in DEEPAGENTS_BUILTIN_TOOL_NAMES:
+            raise AdapterConfigError(
+                f"{field}: '{name}' is a Deep Agents built-in tool name; give the "
+                "custom tool a different name."
+            )
+        tools.append(tool)
+    return tools
+
+
+def _reserved_middleware_names() -> set[str]:
+    """Return names custom middleware may not use.
+
+    Deep Agents replaces a built-in middleware in place when a custom one has the
+    same ``name``, which would silently remove behavior such as filesystem
+    confinement. The names of every middleware class shipped by LangChain and Deep
+    Agents are reserved, together with NeMo Fabric's own tool-policy middleware.
+    """
+
+    import langchain.agents.middleware as langchain_middleware
+
+    names = {ToolGateMiddleware.__name__, ToolEntryGateMiddleware.__name__}
+    modules: list[Any] = [langchain_middleware]
+    try:
+        deepagents_middleware = importlib.import_module("deepagents.middleware")
+    except ImportError:
+        deepagents_middleware = None
+    if deepagents_middleware is not None:
+        modules.append(deepagents_middleware)
+        for info in pkgutil.iter_modules(
+            getattr(deepagents_middleware, "__path__", [])
+        ):
+            try:
+                modules.append(
+                    importlib.import_module(f"deepagents.middleware.{info.name}")
+                )
+            except Exception:
+                # An optional Deep Agents module whose own dependencies are absent
+                # cannot be in the agent's stack, so its names need no reservation.
+                continue
+    for module in modules:
+        for value in vars(module).values():
+            if (
+                isinstance(value, type)
+                and issubclass(value, AgentMiddleware)
+                and value is not AgentMiddleware
+            ):
+                names.add(value.__name__)
+    return names
+
+
+def resolve_custom_middleware(entries: list[dict[str, Any]]) -> list[AgentMiddleware]:
+    """Construct ``harness.settings.deepagents.middleware`` entries in list order.
+
+    Each ref must name an ``AgentMiddleware`` subclass; it is constructed with the
+    entry's ``settings``. Custom agent state is not supported because it would be
+    persisted by the checkpointer and change resume behavior.
+    """
+
+    if not entries:
+        return []
+    reserved = _reserved_middleware_names()
+    middleware: list[AgentMiddleware] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(entries):
+        field = f"harness.settings.deepagents.middleware[{index}]"
+        target = _import_ref(entry["ref"], field)
+        if not (isinstance(target, type) and issubclass(target, AgentMiddleware)):
+            raise AdapterConfigError(
+                f"{field}: {entry['ref']} is {_describe(target)}, not a LangChain "
+                "AgentMiddleware subclass; it was not called."
+            )
+        instance = _construct(target, entry.get("settings", {}), field, entry["ref"])
+        # LangChain reads each instance's state_schema, so check after construction.
+        if instance.state_schema is not AgentMiddleware.state_schema:
+            raise AdapterConfigError(
+                f"{field}: {entry['ref']} declares a custom state_schema, which the "
+                "Deep Agents adapter does not support."
+            )
+        name = instance.name
+        if name in reserved:
+            raise AdapterConfigError(
+                f"{field}: middleware name '{name}' clashes with a LangChain, Deep "
+                "Agents, or NeMo Fabric middleware; set a different name."
+            )
+        if name in seen:
+            raise AdapterConfigError(
+                f"{field}: middleware name '{name}' is used more than once."
+            )
+        seen.add(name)
+        middleware.append(instance)
+    return middleware
+
+
+def _check_middleware_tool_names(
+    middleware: list[AgentMiddleware], custom_names: set[str], mcp_names: set[str]
+) -> None:
+    """Reject tools exported by custom middleware that would shadow another tool."""
+
+    seen: set[str] = set()
+    for index, item in enumerate(middleware):
+        field = f"harness.settings.deepagents.middleware[{index}]"
+        for tool in getattr(item, "tools", None) or []:
+            if not isinstance(tool, BaseTool):
+                raise AdapterConfigError(
+                    f"{field}: exports {_describe(tool)} in its tools list; "
+                    "middleware tools must be LangChain BaseTool instances."
+                )
+            name = tool.name
+            if name in DEEPAGENTS_BUILTIN_TOOL_NAMES:
+                clash = "a Deep Agents built-in tool"
+            elif name in custom_names:
+                clash = "a tools.definitions entry"
+            elif name in mcp_names:
+                clash = "a tool provided by an MCP server"
+            elif name in seen:
+                clash = "a tool exported by other custom middleware"
+            else:
+                seen.add(name)
+                continue
+            raise AdapterConfigError(
+                f"{field}: exports a tool named '{name}', which is also {clash}; "
+                "give the middleware tool a different name."
+            )
+
+
+def _mcp_validation_feedback(error: ValidationError) -> str:
+    """Report field paths and validation reasons, not argument payloads."""
+    details = []
+    for detail in error.errors(
+        include_input=False, include_context=False, include_url=False
+    ):
+        path = ".".join(str(part) for part in detail["loc"]) or "arguments"
+        details.append(f"{path}: {detail['msg']}")
+    return "Tool input validation error: " + "; ".join(details)
+
+
+def _mcp_tool_coroutine(
+    coroutine: Callable[..., Awaitable[Any]],
+) -> Callable[..., Awaitable[Any]]:
+    """Keep MCP response validation failures out of input-error feedback."""
+
+    @wraps(coroutine)
+    async def call_tool(*args: Any, **kwargs: Any) -> Any:
+        """Run once, preserving fatal failures after local argument parsing."""
+        try:
+            return await coroutine(*args, **kwargs)
+        except ValidationError as error:
+            # Local tool input validation runs before this coroutine is entered.
+            raise RuntimeError("MCP tool response validation failed.") from error
+
+    return call_tool
+
+
+def _mcp_secret_env_names(config: AgentConfig) -> set[str]:
+    """Return the client-secret variables of ``service_account`` MCP servers."""
+    servers = config.mcp.servers if config.mcp is not None else {}
+    return mcp_service_account.secret_env_names(
+        spec.authentication for spec in servers.values()
+    )
+
+
+class McpToolResolution(NamedTuple):
+    """MCP tools loaded at startup and the servers that could not be reached."""
+
+    tools: list[Any]
+    unavailable: list[dict[str, str]]
+
+
+async def _discover_server_tools(
+    client: Any, name: str, token_client: Any | None
+) -> list[Any]:
+    """Fetch the server's token, if it has one, then list its tools."""
+    if token_client is not None:
+        # Fetch the token before connecting so a rejected client is reported as
+        # needing authentication instead of as a generic connection failure.
+        await token_client.get_access_token()
+    return await client.get_tools(server_name=name)
+
+
+def _unavailable_reason(error: BaseException) -> str:
+    """Classify a discovery failure; credential problems need authentication."""
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, mcp_service_account.ServiceAccountTokenError):
+            if current.rejected:
+                return mcp_availability.AUTHENTICATION_REQUIRED
+        response = getattr(current, "response", None)
+        if getattr(response, "status_code", None) == 401:
+            return mcp_availability.AUTHENTICATION_REQUIRED
+        pending.extend(getattr(current, "exceptions", ()))
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                pending.append(linked)
+    return mcp_availability.FAILED
+
+
+async def _load_server_tools(
+    client: Any, name: str, transport: str, token_client: Any | None = None
+) -> tuple[list[Any], dict[str, str] | None]:
+    """List one server's tools, reporting an unreachable server instead of raising."""
+    task, timed_out = await mcp_availability.wait_bounded(
+        _discover_server_tools(client, name, token_client),
+        timeout=MCP_DISCOVERY_TIMEOUT_SECONDS,
+        grace=MCP_DISCOVERY_CANCEL_GRACE_SECONDS,
+    )
+    if timed_out:
+        if not task.done():
+            print(
+                f"NeMo Fabric Deep Agents: MCP server {name!r} is still closing its "
+                "connection after the discovery timeout; continuing startup",
+                file=sys.stderr,
+            )
+        return [], mcp_availability.unavailable_server(
+            name, transport, mcp_availability.TIMED_OUT, "TimeoutError"
+        )
+    if task.cancelled():
+        # Caller cancellation is re-raised by wait_bounded, so this cancellation
+        # came from inside the MCP client; treat the server as failed.
+        return [], mcp_availability.unavailable_server(
+            name, transport, mcp_availability.FAILED, "CancelledError"
+        )
+    try:
+        tools = task.result()
+    except Exception as error:
+        return [], mcp_availability.unavailable_server(
+            name,
+            transport,
+            _unavailable_reason(error),
+            mcp_availability.exception_type(error),
+        )
+    return list(tools), None
+
+
+async def resolve_mcp_tools(config: AgentConfig) -> McpToolResolution:
+    """Load tools from every reachable MCP server.
+
+    Invalid server configuration still fails startup. A server that cannot be
+    reached or does not list its tools in time is skipped and reported, so the
+    runtime starts with the tools of the remaining servers. Discovery runs again
+    on every runtime start; a skipped server is not remembered.
+    """
     servers = config.mcp.servers if config.mcp is not None else {}
     connections = {name: _mcp_connection(name, spec) for name, spec in servers.items()}
     if not connections:
-        return []
+        return McpToolResolution([], [])
     from langchain_mcp_adapters.client import MultiServerMCPClient
 
     client = MultiServerMCPClient(connections)
-    return list(await client.get_tools())
+    loaded = await asyncio.gather(
+        *(
+            _load_server_tools(
+                client,
+                name,
+                connection["transport"],
+                getattr(connection.get("auth"), "token_client", None),
+            )
+            for name, connection in connections.items()
+        )
+    )
+    tools: list[Any] = []
+    unavailable: list[dict[str, str]] = []
+    for server_tools, failure in loaded:
+        if failure is None:
+            tools.extend(server_tools)
+        else:
+            unavailable.append(failure)
+    mcp_availability.warn("Deep Agents", unavailable)
+    for tool in tools:
+        # MCP isError results become ToolException, not graph-fatal failures.
+        # Return them as tool feedback; never replay a call automatically.
+        tool.coroutine = _mcp_tool_coroutine(tool.coroutine)
+        tool.handle_tool_error = True
+        tool.handle_validation_error = _mcp_validation_feedback
+    return McpToolResolution(tools, unavailable)
 
 
 def _mcp_connection(name: str, spec: AgentMcpServerConfig) -> dict[str, Any]:
+    """Translate one Fabric MCP server into a langchain-mcp-adapters connection."""
     # A misconfigured server must fail loudly, not be silently dropped.
     transport = spec.transport.strip().lower().replace("-", "_")
     # AgentMcpServerConfig carries the command in ``url`` and stdio extensions.
@@ -400,6 +888,12 @@ def _mcp_connection(name: str, spec: AgentMcpServerConfig) -> dict[str, Any]:
             f"MCP server '{name}' requires a url (or command in url)."
         )
     if transport in ("stdio", "command", "process"):
+        if spec.authentication is not None:
+            # A local process has no HTTP requests to carry a token.
+            raise AdapterConfigError(
+                f"MCP server {name!r} does not support {spec.authentication.type} "
+                "authentication with the stdio transport."
+            )
         connection: dict[str, Any] = {
             "transport": "stdio",
             "command": target,
@@ -414,6 +908,11 @@ def _mcp_connection(name: str, spec: AgentMcpServerConfig) -> dict[str, Any]:
         raise AdapterConfigError(
             f"MCP server '{name}' has unsupported transport '{transport}'."
         )
+    if transport == "websocket" and spec.custom_headers:
+        raise AdapterConfigError(
+            f"MCP server '{name}' does not support custom headers with the "
+            "websocket transport."
+        )
     connection = {"transport": transport, "url": target}
     if headers := spec.custom_headers:
         try:
@@ -423,10 +922,39 @@ def _mcp_connection(name: str, spec: AgentMcpServerConfig) -> dict[str, Any]:
         connection["headers"] = headers
 
     auth = spec.authentication
-    if auth is not None:
+    if auth is None:
+        return connection
+    if auth.type != "service_account":
         raise AdapterConfigError(
             f"MCP server {name!r} {auth.type!r} authentication is not supported by Deep Agents."
         )
+    if transport == "websocket":
+        raise AdapterConfigError(
+            f"MCP server {name!r} does not support service_account authentication "
+            "with the websocket transport."
+        )
+    if any(header.lower() == "authorization" for header in spec.custom_headers):
+        raise AdapterConfigError(
+            f"MCP server {name!r} sets both service_account authentication and an "
+            "Authorization custom header; remove the header."
+        )
+    try:
+        mcp_service_account.validate_secure_url(name, "url", target)
+        token_url = mcp_service_account.validate_token_url(name, auth.token_url)
+        client_secret = mcp_service_account.resolve_client_secret(
+            name, auth.client_secret_env
+        )
+    except ValueError as error:
+        raise AdapterConfigError(f"{error}.") from None
+    token_client = mcp_service_account.ServiceAccountTokenClient(
+        client_id=auth.client_id,
+        client_secret=client_secret,
+        token_url=token_url,
+        scopes=auth.scopes,
+        token_endpoint_auth_method=auth.token_endpoint_auth_method,
+        token_cache_buffer_seconds=auth.token_cache_buffer_seconds,
+    )
+    connection["auth"] = mcp_service_account.service_account_auth(token_client)
     return connection
 
 
@@ -479,7 +1007,10 @@ async def build_agent_kwargs(
     base_dir: str,
     model: Any,
     settings: dict[str, Any],
+    unavailable_mcp_servers: list[dict[str, str]] | None = None,
+    skills_report: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """Build the ``create_deep_agent`` arguments from the normalized config."""
     instruction = common_instructions.system_instruction(
         config,
         adapter="Deep Agents",
@@ -517,21 +1048,52 @@ async def build_agent_kwargs(
                     "local_shell backend because NeMo Fabric cannot resume the "
                     "LangGraph interrupt; use tools.enabled or tools.blocked instead."
                 )
+    # Custom code is resolved before MCP discovery so a bad ref fails fast.
+    custom_tools = resolve_custom_tools(config)
+    custom_middleware = resolve_custom_middleware(extra.get("middleware") or [])
+    mcp_tools = await resolve_tools(config, unavailable_mcp_servers) or []
+    custom_names = {tool.name for tool in custom_tools}
+    mcp_names = {tool.name for tool in mcp_tools}
+    clashes = sorted(custom_names & mcp_names)
+    if clashes:
+        raise AdapterConfigError(
+            f"tools.definitions.{clashes[0]}: the name is also provided by an MCP "
+            "server; give the custom tool a different name."
+        )
+    _check_middleware_tool_names(custom_middleware, custom_names, mcp_names)
     kwargs: dict[str, Any] = {
         "model": model,
-        "tools": await resolve_tools(config),
+        "tools": [*custom_tools, *mcp_tools] or None,
         # deepagents 0.5.x/0.6.x take the system prompt as ``system_prompt``.
         "system_prompt": instruction.content if instruction else None,
-        "skills": resolve_skills(config),
-        "backend": resolve_backend(runtime_context, base_dir, extra.get("backend")),
     }
+    kwargs["skills"], kwargs["backend"] = resolve_skills(
+        config,
+        runtime_context,
+        base_dir,
+        resolve_backend(
+            runtime_context,
+            base_dir,
+            extra.get("backend"),
+            withheld_env=_mcp_secret_env_names(config),
+        ),
+        skills_report,
+    )
     # Deep Agents-specific settings (e.g. subagents, interrupt_on) pass through,
     # after validation against the documented JSON-serializable allow-list.
     kwargs.update(
         {key: extra[key] for key in DEEPAGENTS_PASSTHROUGH_KEYS if key in extra}
     )
+    # Custom middleware runs inside an entry policy check, so a wrapper that runs a
+    # tool itself cannot skip the policy, and before the final policy check, so a
+    # wrapper that rewrites a call is checked again. Relay is appended later, so
+    # telemetry records what actually executes.
+    if custom_middleware:
+        kwargs["middleware"] = list(custom_middleware)
     if enabled is not None or blocked:
         middleware = list(kwargs.get("middleware") or [])
+        if custom_middleware:
+            middleware.insert(0, tool_policy_middleware(enabled, blocked, entry=True))
         middleware.append(tool_policy_middleware(enabled, blocked))
         kwargs["middleware"] = middleware
         kwargs["subagents"] = _gated_subagents(
@@ -588,6 +1150,24 @@ def _validated_deepagents_settings(extra: Any) -> dict[str, Any]:
             raise AdapterConfigError(
                 "harness.settings.deepagents.backend.type must be 'local_shell'."
             )
+
+    middleware_config = extra.get("middleware")
+    if middleware_config is not None:
+        if not isinstance(middleware_config, list):
+            raise AdapterConfigError(
+                "harness.settings.deepagents.middleware must be a list of "
+                "{ref, settings} entries."
+            )
+        for index, entry in enumerate(middleware_config):
+            field = f"harness.settings.deepagents.middleware[{index}]"
+            if not isinstance(entry, dict) or "ref" not in entry:
+                raise AdapterConfigError(f"{field} must be a mapping with a 'ref'.")
+            unknown_entry = sorted(set(entry) - {"ref", "settings"})
+            if unknown_entry:
+                raise AdapterConfigError(
+                    f"{field} has unsupported field(s) {unknown_entry}; supported "
+                    "fields are ['ref', 'settings']."
+                )
     return dict(extra)
 
 
@@ -644,6 +1224,7 @@ class DeepAgentsRuntime:
     """One compiled Deep Agents graph and checkpointer owned by a Fabric runtime."""
 
     def __init__(self) -> None:
+        """Create an unstarted runtime with no graph or checkpointer."""
         self._started = False
         self._stopping = False
         self._active_invoke_task: asyncio.Task[Any] | None = None
@@ -655,6 +1236,8 @@ class DeepAgentsRuntime:
         self._base_url: str | None = None
         self._thread_id: str | None = None
         self._completed_invocations = 0
+        self._mcp_unavailable: list[dict[str, str]] = []
+        self._skills_report: dict[str, Any] | None = None
         self._checkpointer: Any = None
         self._agent: Any = None
         self._observability: Observability | None = None
@@ -668,6 +1251,7 @@ class DeepAgentsRuntime:
         self._telemetry_quarantine_cause: str | None = None
 
     async def start(self, payload: dict[str, Any]) -> None:
+        """Build the graph, open the checkpointer and load MCP tools."""
         if self._started:
             raise lifecycle.LifecycleError(
                 "deepagents_runtime_already_started",
@@ -712,13 +1296,19 @@ class DeepAgentsRuntime:
                 relay_enabled,
             )
 
+            mcp_unavailable: list[dict[str, str]] = []
+            skills_report: list[dict[str, Any]] = []
             agent_kwargs = await build_agent_kwargs(
                 agent_config,
                 runtime_context,
                 base_dir,
                 model,
                 settings,
+                mcp_unavailable,
+                skills_report,
             )
+            self._mcp_unavailable = mcp_unavailable
+            self._skills_report = skills_report[0] if skills_report else None
             self._checkpointer = await open_checkpointer(
                 checkpointer_path(runtime_context, base_dir, runtime_id)
             )
@@ -784,6 +1374,7 @@ class DeepAgentsRuntime:
         request: AgentRunRequest,
         runtime_context: RuntimeContext,
     ) -> AgentRunResult:
+        """Run one turn on the started graph and normalize its result."""
         start_payload = self._start_payload
         if not self._started or self._agent is None or start_payload is None:
             raise lifecycle.LifecycleError(
@@ -832,6 +1423,8 @@ class DeepAgentsRuntime:
             telemetry_quarantine_cause=(
                 self._telemetry_quarantine_cause if inherited_quarantine else None
             ),
+            unavailable_mcp_servers=self._mcp_unavailable,
+            skills_report=self._skills_report,
         )
         failed = bool(output.pop("failed", False))
         reported_error = output.pop("error", None)
@@ -1143,6 +1736,7 @@ class DeepAgentsRuntime:
         return observed("passed", None)
 
     async def stop(self) -> None:
+        """Release the graph and checkpointer; safe to call more than once."""
         self._stopping = True
         checkpointer = self._checkpointer
         self._start_payload = None
@@ -1151,6 +1745,8 @@ class DeepAgentsRuntime:
         self._base_url = None
         self._thread_id = None
         self._completed_invocations = 0
+        self._mcp_unavailable = []
+        self._skills_report = None
         self._checkpointer = None
         self._agent = None
         self._observability = None
@@ -1372,7 +1968,10 @@ def normalize_output(
     relay_artifacts: list[dict[str, str]] | None,
     telemetry_error: str | None = None,
     telemetry_quarantine_cause: str | None = None,
+    unavailable_mcp_servers: list[dict[str, str]] | None = None,
+    skills_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Build the adapter output for one turn from the final graph state."""
     messages = _extract_messages(result_state)
     response = _final_response(messages)
     # Aggregate usage/cost from this turn's messages only; the replayed final state
@@ -1410,6 +2009,12 @@ def normalize_output(
         output["telemetry"] = telemetry
     if relay_artifacts is not None:
         output["relay_artifacts"] = relay_artifacts
+    # Absent when every configured server loaded, so clean runs keep their shape.
+    if mcp := mcp_availability.output_block(unavailable_mcp_servers or []):
+        output["mcp"] = mcp
+    # Present when skills are configured; each result gets its own copy.
+    if skills_report:
+        output["skills"] = copy.deepcopy(skills_report)
     return output
 
 
@@ -1467,6 +2072,9 @@ def _message_to_dict(message: Any) -> dict[str, Any]:
 
 
 def _final_response(messages: list[dict[str, Any]]) -> Any:
+    # A tool with return_direct=True ends the turn with its own result.
+    if messages and str(messages[-1].get("role", "")) == "tool":
+        return messages[-1].get("content")
     for message in reversed(messages):
         role = str(message.get("role", ""))
         if role in ("ai", "assistant"):
@@ -1544,7 +2152,6 @@ def _supported_kwargs(callable_obj: Any, kwargs: dict[str, Any]) -> dict[str, An
         return dict(kwargs)
     supported = {param.name for param in parameters}
     return {key: value for key, value in kwargs.items() if key in supported}
-
 
 
 # Selected software reported by the shared lifecycle host; no dependency scan.

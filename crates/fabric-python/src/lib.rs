@@ -10,13 +10,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nemo_fabric_core::{
-    EnvironmentHandle, EnvironmentReference, FabricConfig, FabricError, OpenAiStreamTransport,
-    ResolveContext, RunPlan, RunRequest, RuntimeHandle, ServiceHandle, ServiceReference,
-    doctor_plan, inspect_adapter_config,
+    AdapterDescriptor, AdapterTargetDescriptor, EnvironmentHandle, EnvironmentReference,
+    FabricConfig, FabricError, OpenAiStreamTransport, ResolveContext, RunPlan, RunRequest,
+    RuntimeHandle, ServiceHandle, ServiceReference, doctor_plan, inspect_adapter_config,
     resolve_diagnostic_plan_from_config_with_adapter_directories,
     resolve_run_plan_from_config_with_adapter_directories, run_plan,
 };
-use pyo3::exceptions::{PyRuntimeError, PyTimeoutError};
+use pyo3::exceptions::{PyException, PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 
 pyo3::create_exception!(
@@ -70,22 +70,35 @@ fn plan_config(py: Python<'_>, config_json: String, base_dir: Option<String>) ->
 
 /// Inspect supplied host metadata without probing executable adapter locations.
 #[pyfunction]
-#[pyo3(signature = (config_json, descriptor_path, target_descriptor_path=None))]
+#[pyo3(signature = (config_json, descriptor_json=None, target_descriptor_json=None, diagnostics=true))]
 fn inspect_adapter_metadata(
     py: Python<'_>,
     config_json: String,
-    descriptor_path: String,
-    target_descriptor_path: Option<String>,
+    descriptor_json: Option<String>,
+    target_descriptor_json: Option<String>,
+    diagnostics: bool,
 ) -> PyResult<String> {
-    let config = parse_config(config_json)?;
+    // Only config parse errors are masked: config JSON values can contain credentials.
+    let config = parse_config(config_json)
+        .map_err(|_| PyRuntimeError::new_err("invalid Fabric configuration"))?;
+    let Some(descriptor_json) = descriptor_json else {
+        if target_descriptor_json.is_some() {
+            return Err(PyRuntimeError::new_err(
+                "target metadata requires adapter metadata",
+            ));
+        }
+        py.detach(|| nemo_fabric_core::config::validate_inspection_config(&config))
+            .map_err(to_py_error)?;
+        return to_json(&());
+    };
+    let descriptor: AdapterDescriptor = serde_json::from_str(&descriptor_json)
+        .map_err(|error| PyRuntimeError::new_err(format!("invalid adapter descriptor: {error}")))?;
+    let target: Option<AdapterTargetDescriptor> = target_descriptor_json
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|error| PyRuntimeError::new_err(format!("invalid target descriptor: {error}")))?;
     let inspection = py
-        .detach(|| {
-            inspect_adapter_config(
-                config,
-                Path::new(&descriptor_path),
-                target_descriptor_path.as_deref().map(Path::new),
-            )
-        })
+        .detach(|| inspect_adapter_config(config, &descriptor, target.as_ref(), diagnostics))
         .map_err(to_py_error)?;
     to_json(&inspection)
 }
@@ -284,6 +297,150 @@ fn check_environment(
     to_json(&report)
 }
 
+/// Read a saved result from the configured artifact root.
+#[pyfunction]
+fn invocation_result(
+    py: Python<'_>,
+    artifacts: Option<String>,
+    agent: String,
+    runtime_id: String,
+    request_id: String,
+) -> PyResult<String> {
+    let root = artifacts
+        .map(PathBuf::from)
+        .map_or_else(nemo_fabric_core::runtime::default_artifact_root, Ok)
+        .map_err(to_py_error)?;
+    let result = py
+        .detach(|| {
+            nemo_fabric_core::runtime::invocation_result(&root, &agent, &runtime_id, &request_id)
+        })
+        .map_err(|_| {
+            PyRuntimeError::new_err(
+                "The invocation result is unavailable; do not replay uncertain work.",
+            )
+        })?;
+    to_json(&result)
+}
+
+/// Mark a local one-shot result as awaiting lifecycle finalization.
+#[pyfunction]
+fn _begin_run_result(
+    py: Python<'_>,
+    plan_json: String,
+    runtime_json: String,
+    request_json: String,
+) -> PyResult<()> {
+    let plan = parse_run_plan(plan_json)?;
+    let runtime = parse_runtime_handle(runtime_json)?;
+    let request: RunRequest = serde_json::from_str(&request_json).map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("The invocation request is invalid.")
+    })?;
+    py.detach(|| nemo_fabric_core::runtime::begin_run_result(&plan, &runtime, &request))
+        .map_err(to_py_error)
+}
+
+/// Finalize a saved one-shot protocol failure after cleanup.
+#[pyfunction]
+fn _finish_failed_run_result(
+    py: Python<'_>,
+    plan_json: String,
+    runtime_json: String,
+    request_json: String,
+    events_json: String,
+) -> PyResult<()> {
+    let plan = parse_run_plan(plan_json)?;
+    let runtime = parse_runtime_handle(runtime_json)?;
+    let request: RunRequest = serde_json::from_str(&request_json).map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("The invocation request is invalid.")
+    })?;
+    let events: Vec<nemo_fabric_core::FabricEvent> = serde_json::from_str(&events_json)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("The cleanup events are invalid."))?;
+    py.detach(|| {
+        nemo_fabric_core::runtime::finish_failed_run_result(&plan, &runtime, &request, events)
+    })
+    .map_err(to_py_error)
+}
+
+/// Persist a result after the Python one-shot lifecycle finishes cleanup.
+#[pyfunction]
+fn _save_run_result(
+    py: Python<'_>,
+    plan_json: String,
+    runtime_json: String,
+    result_json: String,
+) -> PyResult<()> {
+    let plan = parse_run_plan(plan_json)?;
+    let runtime = parse_runtime_handle(runtime_json)?;
+    let result: nemo_fabric_core::RunResult = serde_json::from_str(&result_json)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("The completed result is invalid."))?;
+    py.detach(|| nemo_fabric_core::runtime::save_run_result(&plan, &runtime, &result))
+        .map_err(|_| PyRuntimeError::new_err("The final invocation result could not be saved."))
+}
+
+/// Read a saved result through an OpenShell environment.
+#[pyfunction]
+fn invocation_result_environment(
+    py: Python<'_>,
+    environment_json: String,
+    agent: String,
+    runtime_id: String,
+    request_id: String,
+) -> PyResult<String> {
+    let environment = parse_environment_handle(environment_json)?;
+    let result = py
+        .detach(|| {
+            nemo_fabric_core::runtime::invocation_result_environment(
+                &environment,
+                &agent,
+                &runtime_id,
+                &request_id,
+            )
+        })
+        .map_err(|error| {
+            let failure = PyRuntimeError::new_err(
+                "The invocation result is unavailable; do not replay uncertain work.",
+            );
+            if let FabricError::EnvironmentProviderOperation { code, .. } = error {
+                match Python::attach(|py| failure.value(py).setattr("code", code)) {
+                    Ok(()) => failure,
+                    Err(error) => error,
+                }
+            } else {
+                failure
+            }
+        })?;
+    to_json(&result)
+}
+
+/// Read recorded runtime status through an OpenShell environment.
+#[pyfunction]
+fn runtime_status_environment(
+    py: Python<'_>,
+    environment_json: String,
+    agent: String,
+    runtime_id: String,
+) -> PyResult<String> {
+    let environment = parse_environment_handle(environment_json)?;
+    let report = py
+        .detach(|| {
+            nemo_fabric_core::runtime::runtime_status_environment(&environment, &agent, &runtime_id)
+        })
+        .map_err(|error| {
+            let code = match &error {
+                FabricError::EnvironmentProviderOperation { code, .. }
+                    if matches!(code.as_str(), "wrong_agent" | "runtime_unavailable") =>
+                {
+                    code.as_str()
+                }
+                _ => "status_failed",
+            };
+            let exception = PyRuntimeError::new_err("The runtime status lookup failed.");
+            let _ = exception.value(py).setattr("code", code);
+            exception
+        })?;
+    to_json(&report)
+}
+
 /// Check health for a registered service.
 #[pyfunction]
 fn check_service(py: Python<'_>, service_json: String, request_json: String) -> PyResult<String> {
@@ -358,9 +515,29 @@ fn runtime_resource_snapshot(
     to_json(&snapshot)
 }
 
+/// Recheck the completed result after Python-owned lifecycle cleanup.
+#[pyfunction]
+fn finalize_run_result(result_json: String, max_response_bytes: u32) -> PyResult<String> {
+    let mut result: nemo_fabric_core::RunResult = serde_json::from_str(&result_json)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    result
+        .enforce_response_limit(nemo_fabric_core::ResponseLimits {
+            max_response_bytes,
+            ..Default::default()
+        })
+        .map_err(to_py_error)?;
+    to_json(&result)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(check_environment, m)?)?;
+    m.add_function(wrap_pyfunction!(runtime_status_environment, m)?)?;
+    m.add_function(wrap_pyfunction!(invocation_result, m)?)?;
+    m.add_function(wrap_pyfunction!(_save_run_result, m)?)?;
+    m.add_function(wrap_pyfunction!(_finish_failed_run_result, m)?)?;
+    m.add_function(wrap_pyfunction!(_begin_run_result, m)?)?;
+    m.add_function(wrap_pyfunction!(invocation_result_environment, m)?)?;
     m.add_function(wrap_pyfunction!(check_service, m)?)?;
     m.add("ServiceInUseError", m.py().get_type::<ServiceInUseError>())?;
     m.add(
@@ -372,6 +549,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<ResourceObservationUnsupportedError>(),
     )?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(finalize_run_result, m)?)?;
     m.add_function(wrap_pyfunction!(plan_config, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_adapter_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(doctor_config, m)?)?;
@@ -400,15 +578,82 @@ where
 }
 
 fn to_py_error(error: nemo_fabric_core::FabricError) -> PyErr {
+    let session_code = match &error {
+        FabricError::Session { code, .. } => Some((code.as_str(), false)),
+        FabricError::StateInUse { .. } => Some(("state_in_use", true)),
+        // Name the cause so callers that keep only codes, such as the runtime
+        // server's diagnostics, can tell why local storage was refused.
+        FabricError::InvalidConfig { field, .. } if field == "local_storage" => {
+            Some(("local_storage_unavailable", false))
+        }
+        FabricError::AdapterLifecycleOperation { code, .. } if code.starts_with("session_") => {
+            Some((code.as_str(), code == "session_busy"))
+        }
+        _ => None,
+    };
+    if let Some((code, retryable)) = session_code {
+        return Python::attach(|py| {
+            let exception = PyRuntimeError::new_err(error.to_string());
+            let _ = exception.value(py).setattr("code", code);
+            let _ = exception.value(py).setattr("retryable", retryable);
+            exception
+        });
+    }
     match &error {
-        FabricError::AdapterLifecycleOperation { code, .. } if code == "host_timeout" => {
-            PyTimeoutError::new_err(error.to_string())
+        FabricError::AdapterLifecycleOperation { code, metadata, .. }
+            if code == "host_timeout" || code == "timeout" =>
+        {
+            let timeout = PyTimeoutError::new_err(error.to_string());
+            Python::attach(|py| {
+                let attachment = (|| -> PyResult<()> {
+                    let details = py.import("json")?.call_method1(
+                        "loads",
+                        (serde_json::to_string(metadata)
+                            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,),
+                    )?;
+                    timeout.value(py).setattr("details", details)
+                })();
+                // Metadata enrichment must not change the timeout classification.
+                match attachment {
+                    Err(error) if !error.is_instance_of::<PyException>(py) => error,
+                    _ => timeout,
+                }
+            })
         }
         FabricError::ResourceObservationUnavailable { .. } => {
             ResourceObservationUnavailableError::new_err(error.to_string())
         }
         FabricError::ResourceObservationUnsupported { .. } => {
             ResourceObservationUnsupportedError::new_err(error.to_string())
+        }
+        FabricError::AdapterLifecycleOperation { code, .. } => {
+            // Keep the adapter's stable code so the SDK can report it.
+            let py_error = PyRuntimeError::new_err(error.to_string());
+            match Python::attach(|py| py_error.value(py).setattr("code", code)) {
+                Ok(()) => py_error,
+                Err(setattr_error) => setattr_error,
+            }
+        }
+        FabricError::RuntimeCleanupPending(context) => {
+            let failure = PyRuntimeError::new_err(
+                "Runtime cleanup is unconfirmed; retry cleanup_runtime.stop().",
+            );
+            let encoded = match serde_json::to_string(context.runtime()) {
+                Ok(encoded) => encoded,
+                Err(_) => {
+                    return PyRuntimeError::new_err("Runtime cleanup context is unavailable.");
+                }
+            };
+            match Python::attach(|py| -> PyResult<()> {
+                failure.value(py).setattr("code", "cleanup_unconfirmed")?;
+                let handle = py.import("json")?.call_method1("loads", (encoded,))?;
+                failure
+                    .value(py)
+                    .setattr("_fabric_cleanup_runtime_handle", handle)
+            }) {
+                Ok(()) => failure,
+                Err(error) => error,
+            }
         }
         _ => PyRuntimeError::new_err(error.to_string()),
     }

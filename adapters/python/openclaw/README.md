@@ -55,7 +55,7 @@ Before migration, copy every legacy session directory while the Gateway is stopp
 
 Run `openclaw doctor --fix` with the 2026.9.34 executable and the same path settings. The command imports legacy `sessions.json` files and JSONL session data into each agent's SQLite database. Restart the Gateway after the command succeeds. Keep the verified backup for rollback.
 
-Managed runtimes and NeMo Fabric-owned services use temporary state directories, so each new Gateway starts with fresh state.
+Managed runtimes and NeMo Fabric-owned services use temporary state by default. Set `runtime.keep_state=true` to retain the native Gateway home across restarts.
 
 ## Configuration
 
@@ -70,13 +70,28 @@ The adapter maps these fields into a generated `openclaw.json` before starting
 the Gateway. A non-empty `tools.enabled` list maps to `tools.allow`, an empty
 list maps to a wildcard `tools.deny` policy, and `tools.blocked` maps to
 `tools.deny`. It uses a generated one-time token, loopback binding, and an
-isolated temporary OpenClaw state directory. The Gateway is stopped and its
-temporary configuration is removed when the NeMo Fabric runtime stops.
+isolated OpenClaw state directory. Managed-runtime shutdown stops the Gateway and removes its temporary configuration. Retained native state remains available when `runtime.keep_state=true`.
 
-For custom OpenAI-compatible providers, set `models.<role>.base_url`; the
-adapter generates an OpenClaw custom provider using the
-`openai-completions` API adapter. Set `api_key_env` when that provider requires
-an API key.
+OpenClaw connects MCP servers per session when a run starts. A server that
+cannot be reached is skipped and the run continues with the tools of the
+remaining servers; OpenClaw retries the server on a later run. After each
+invocation of a managed runtime, the adapter reads OpenClaw's `tools.effective`
+inventory for the session and reports the servers OpenClaw could not use under
+`output.mcp.unavailable_servers` (`name`, `transport`, and a `reason` of
+`failed` or `timed_out`). The adapter writes a warning to standard error the
+first time a server is reported unavailable in a runtime. Error messages are
+omitted because they can carry credentials, and OpenClaw does not expose an
+error type. The report reflects the latest attempt, so a recovered server
+disappears from later results. Reading the inventory runs one OpenClaw CLI command per invocation
+when MCP servers are configured. Runtimes that connect to a prepared service
+do not report MCP availability.
+
+For custom providers, set `models.<role>.base_url`; the adapter generates an
+OpenClaw custom provider using the `openai-completions` API adapter, or the
+OpenClaw request adapter named by `models.<role>.api`, such as
+`anthropic-messages`. Set `api_key_env` when that provider requires an API
+key. `api` requires `base_url` and is unavailable when attaching to a
+deployment-owned service.
 
 If that endpoint supports `stream_options.include_usage`, set
 `models.<role>.settings.supports_usage_in_streaming` to `true`. This maps to
@@ -96,6 +111,47 @@ reported counters under
 observations add `zero_unverified`. These observations do not establish
 complete accounting for retries, compaction, child agents, or background work.
 
+### Skills
+
+The adapter supports `skills.paths`, `skills.directories`, `skills.bundled`,
+and `skills.duplicates`. `skills.paths` is unchanged: each path must be a
+folder that holds `SKILL.md`, and is passed, resolved, to
+`skills.load.extraDirs`. The mount, not NeMo Fabric, makes a skill read-only.
+Each comment in this example names one setup; the whole list is the mixed
+setup:
+
+```yaml
+skills:
+  directories:
+    # A folder, read-only: mount it read-only; every skill in it loads.
+    - folder: /mnt/team-skills
+    # Chosen skills, read-only: mount each skill read-only, one skill entry each.
+    - skill: /mnt/release-review
+    - skill: /mnt/incident-triage
+    # A folder, read-write: skills written into it load at the next start.
+    - folder: /mnt/agent-skills
+  # Mixed: one list holds any of these; last_wins lets a later entry win.
+  duplicates: last_wins
+  bundled:
+    include: [github, weather]
+```
+
+Skills the agent installs through OpenClaw itself don't go to a `directories`
+folder, and are lost at stop until state is kept across restarts
+([#578](https://github.com/NVIDIA/NeMo-Fabric/issues/578)); the
+[OpenClaw guide](../../../docs/integrations/harness/openclaw/openclaw.mdx#skills)
+says where they go.
+
+At start, the adapter reads each skill's front matter with OpenClaw's own
+parser, through the `node` that runs OpenClaw, and runs
+`openclaw skills list` to confirm what loads.
+[Configure Skills](../../../docs/integrations/harness/skills.mdx) describes
+the fields, the common setups, start checks, the run report, and how OpenClaw
+differs from other harnesses. The
+[OpenClaw guide](../../../docs/integrations/harness/openclaw/openclaw.mdx#skills)
+covers OpenClaw's skip reasons, what happens when the parser can't run,
+precedence, and bundled-skill handling.
+
 ### Harness Settings
 
 Only OpenClaw's default `openclaw` agent runtime is supported.
@@ -104,17 +160,88 @@ The following settings are specific to the OpenClaw adapter:
 | Setting | Default | Description |
 | --- | --- | --- |
 | `openclaw_command` | `openclaw` | Executable name or path. |
-| `agent_id` | `default` | OpenClaw agent for NeMo Fabric-originated invocations. |
+| `agent_id` | `default` | Selected agent for SDK and managed native clients. |
 | `channel_config` | None | OpenClaw-native `channels` and `bindings` for a prepared service. Every binding must target `agent_id`. Managed runtimes reject this setting. |
 | `port_range` | Random available range | Inclusive consumer-allocated range with `start` and `end` fields; it must span at least 111 ports. |
-| `startup_timeout_seconds` | `30` | Gateway startup timeout. |
-| `shutdown_timeout_seconds` | `5` | Graceful shutdown timeout. |
+| `interfaces.dashboard` | None | Serve the Control UI on a managed runtime, with an exact `port`, optional `enabled`, and `public_origins`; refer to the [dashboard guide](../../../docs/integrations/harness/openclaw/openclaw-dashboard.mdx). |
+| `interfaces.terminal` | None | Attach the native terminal to the existing Gateway, without a separate port. Refer to the [terminal guide](../../../docs/integrations/harness/openclaw/openclaw-tui.mdx). |
+| `startup_timeout_seconds` | `60` | One deadline for all of start, from checking the `openclaw` command to the Gateway becoming ready; at most 75 seconds. |
+| `shutdown_timeout_seconds` | `15` | Graceful Gateway shutdown timeout. OpenClaw's descriptor allows 30 seconds for the complete adapter stop. Overrides must leave time for cleanup within that limit. Stop reports an error if the Gateway process is still running after cleanup. |
 | `connect_timeout_seconds` | `10` | Local HTTP connection timeout. |
 | `read_timeout_seconds` | None | Local HTTP response timeout. When unset, the invocation timeout bounds the response. |
+| `agents.defaults.heartbeat.every` | OpenClaw native default | Recurring heartbeat interval with units, such as `30m`; `0m` disables the recurring cadence but not event-driven turns. |
+| `agents.defaults.compaction.memoryFlush.enabled` | OpenClaw native default | Pre-compaction memory flush turn. Compaction itself still runs. |
+| `tools.exec.notifyOnExit` | OpenClaw native default | System event and heartbeat when a backgrounded `exec` process exits. |
+| `tools.toolSearch` | OpenClaw native default | Tool search for large tool catalogs. |
+| `tools.codeMode` | OpenClaw native default | Code Mode, which can take precedence over tool search and exposes only `exec` and `wait`; do not combine it with blocking `exec`. |
+| `tools.web.fetch.ssrfPolicy.allowRfc2544BenchmarkRange` | OpenClaw native default (blocked) | Lets `web_fetch`, `image`, and `pdf` connect to `198.18.0.0/15`; set it only behind a fake-IP proxy that owns the range and enforces its own destination policy. |
+| `tools.web.fetch.ssrfPolicy.allowIpv6UniqueLocalRange` | OpenClaw native default (blocked) | The same opt-in for `fc00::/7`. |
+| `plugins.bundled.entries.memory-core.config.dreaming.enabled` | OpenClaw native default | Scheduled dreaming in the `memory-core` plugin. |
+| `plugins.bundled`, `plugins.external` | None | Plugins to turn on or off; refer to [Plugins](#plugins). |
+
+The `agents` and `tools` settings use OpenClaw's native structure, and `plugins` maps onto it. The adapter merges only the fields you set into the generated `openclaw.json` for managed runtimes and prepared services, beside the generated `agents.defaults`, `tools.allow`, `tools.deny`, and adapter-owned plugin entries, without replacing generated keys. Omitting a field preserves the current behavior. `harness.settings.tools` is separate from the normalized top-level `tools.enabled` and `tools.blocked` selectors. Attached Gateways reject these settings. These controls do not stop context compaction or correlate concurrent sessions, and they do not add NeMo Relay support; refer to [Native Gateway Controls](../../../docs/integrations/harness/openclaw/openclaw.mdx#native-gateway-controls).
 
 OpenClaw's [derived-port mapping](https://docs.openclaw.ai/gateway/multiple-gateways#port-mapping-derived) uses `base_port + 2` for browser control and allocates browser CDP ports from `base_port + 11` through `base_port + 110`. Set `port_range` when the consumer reserves a port range before configuring NeMo Fabric; the adapter selects a base whose complete derived footprint fits inside that range. The adapter verifies only that `base_port` and `base_port + 2` are available before startup. OpenClaw allocates the CDP ports on demand instead of reserving the complete range, so the adapter cannot guarantee that those ports will still be available when OpenClaw needs them. Keep the configured range reserved for the lifetime of the runtime when using OpenClaw browser features.
 
-Relay telemetry and native OpenTelemetry are not supported.
+With native interfaces enabled, one Gateway owns all four client paths. A small adapter-owned plugin adds the configured instruction for the selected agent through the public `before_prompt_build` hook while preserving OpenClaw's native prompt and tool guidance. SDK requests omit duplicate instruction injection in that mode; SDK-only and service behavior are preserved. The existing `replace` mode selects the Fabric instruction without replacing OpenClaw's internal prompt. Model, workspace, tools, MCP, and skill configuration are shared; native responses remain native.
+
+Startup verifies the loaded hook through an authenticated, model-free probe before publishing connection files. Missing, blocked, or mismatched hooks fail with `openclaw_shared_configuration_unavailable`. The plugin requires both `allowConversationAccess` and `allowPromptInjection`: pinned OpenClaw gates `before_prompt_build` behind both permissions for external plugins.
+
+After readiness, private `interfaces/gateway.json` discovery references `dashboard.token` or `gateway.token`. Terminal selection adds an executable `interfaces/terminal` and `terminal.running` marker; the marker is removed first on stop. The launcher uses private client configuration and an environment SecretRef, not token arguments. Terminal attachment currently requires POSIX. Pinned TUI `/quit` can use a native exit-code-130 fallback while the Gateway stays usable.
+
+Refer to the [four-path architecture](../../../docs/integrations/harness/openclaw/openclaw.mdx) and [repeatable examples](../../../examples/interfaces/openclaw/README.md). Relay telemetry, ATIF/ATOF export, and native OpenTelemetry are not supported.
+
+With native browser or terminal access enabled, runtime activity is `unknown`; healthy endpoints can still pass normalized checks. SDK invocation state alone cannot account for native work.
+
+### Plugins
+
+`harness.settings.plugins.bundled.entries` turns plugins that ship with OpenClaw on or off. `harness.settings.plugins.external` lists prepared plugin folders in `paths` and their plugins in `entries`. At start, every entry with `enabled: true` must be loaded by the Gateway. With `runtime.keep_state=true`, plugins the agent installs stay after a restart. Refer to [Plugins](../../../docs/integrations/harness/openclaw/openclaw.mdx#plugins).
+
+## Cold Resume
+
+Set `runtime.keep_state=true` and configure `runtime.artifacts` to retain the native OpenClaw home. Save `runtime.session_ref` and pass that reference to select the same conversation after stopping the runtime:
+
+```python
+from nemo_fabric import Fabric, RunRequest
+
+fabric = Fabric()
+async with await fabric.start_runtime(config, base_dir=base_dir) as runtime:
+    reference = runtime.session_ref
+    await runtime.invoke(input="Remember the deployment checklist.")
+
+async with await fabric.start_runtime(
+    config, base_dir=base_dir, session_ref=reference
+) as resumed:
+    if resumed.recovery_warnings:
+        # Inspect native and external state before acknowledging recovery.
+        result = await resumed.invoke(
+            request=RunRequest(
+                input="Continue after inspection.", acknowledge_recovery=True
+            )
+        )
+    else:
+        result = await resumed.invoke(input="Continue the checklist.")
+```
+
+Omitting `session_ref` creates a fresh conversation, even when storage contains earlier conversations. The saved reference contains the native session UUID and adapter identity. Each replacement receives a new NeMo Fabric runtime ID. The Gateway loads conversation history through supported native session methods. NeMo Fabric sends only the new turn and never replays prior prompts or tool calls.
+
+The retained home preserves native conversations, indexes, installed skills, caches, credentials, and channel state that OpenClaw stores there. Workspace memory files such as `MEMORY.md` and `memory/` remain in the configured workspace. Retain that workspace and any external native directories when replacing a sandbox. Generated configuration and Gateway authentication are recreated for each managed start. Protect and mount the complete retained storage root when replacing a sandbox. The reference must resolve within that storage. Missing sessions, changed native identity, and active native work fail startup. A native conversation reset can invalidate an older reference.
+
+Retained session checks share one authenticated Gateway WebSocket connection per runtime. Model requests continue through the existing Chat Completions endpoint.
+
+When a newly started managed Gateway finds an interrupted turn still marked as running, the adapter asks the Gateway to confirm that no work is active. The same conversation opens with a recovery warning. Connected service runtimes continue to reject sessions marked as active.
+
+An interrupted turn can have unknown external effects. When native history cannot confirm completion, startup returns `recovery_warnings` and invocation requires `acknowledge_recovery=True` after inspection. Earlier work is never automatically retried. An invocation whose native completion cannot be confirmed reports `failed` with `session_recovery_required` and preserves the available response for inspection.
+
+Gateway HTTP errors, provider failures, and request timeouts also require recovery acknowledgment before the next retained invocation, including within a live runtime. A failed response can follow tool execution or other external effects. Inspect the native session and external state before passing `acknowledge_recovery=True`.
+
+NeMo Fabric retains known unresolved tool calls in its completion record. A gap in the Gateway's recent history window also requires recovery acknowledgment. New work can confirm completion after acknowledgment when its history remains visible.
+
+Keep native session resets separate from SDK invocations. The adapter checks the native session UUID around history reads and before dispatch. OpenClaw 2026.9.34 has no expected-UUID condition on Chat Completions requests, so a reset after the final check can still redirect a turn. The remaining dispatch race is tracked in [#638](https://github.com/NVIDIA/NeMo-Fabric/issues/638).
+
+A prepared service keeps the Gateway and retained-state lock until release. Stopping a connected runtime closes that runtime's client. The service continues serving native chat channels. A retained namespace allows one connected runtime at a time. Failed Gateway cleanup retains ownership and can be retried before a replacement starts. Caller-owned attached services reject retained sessions because the current service reference cannot verify a native storage boundary.
+
+With retention enabled, the dashboard token lives at `<state_dir>/interfaces/dashboard.token`, where `state_dir` is the retained home supplied by NeMo Fabric. Each managed start rotates the token and removes stale token material, including when the dashboard is disabled. The token is private and removed on stop. To remove retained data, stop all runtimes, release any owned service, then remove the selected retained home and its NeMo Fabric session metadata from the artifact storage.
 
 ## Gateway Health
 
@@ -230,14 +357,10 @@ shows a sanitized service handle:
 }
 ```
 
-You can start multiple runtimes with the same service. Each runtime uses its
-own `runtime_id` as the OpenClaw Chat Completions `user`, so turns remain in a
-runtime-specific session. Stop all connected runtimes before releasing the
+You can start multiple runtimes with the same service. Ephemeral runtimes use their `runtime_id` as the Chat Completions `user`. Retained runtimes select a native conversation through an explicit session key. Stop all connected runtimes before releasing the
 service. NeMo Fabric rejects release while a connected runtime is active.
 
-Service handles use a process-local registry. Reconstructing a service after
-the NeMo Fabric process exits is not supported yet; cold resume will define that
-behavior separately.
+Service handles use a process-local registry. After the service is released, retained conversations can be opened by a new managed runtime or prepared service using the same storage and saved `SessionRef`. Service handles cannot be reconstructed after the NeMo Fabric process exits.
 
 ## Attach to a Caller-Owned Gateway
 
@@ -270,8 +393,9 @@ async with await fabric.attach_service(config, reference) as service:
 The attached configuration can contain request-level model sampling and a
 system instruction. Remove deployment-owned model endpoints, API-key
 references, tools, MCP servers, skills, the OpenClaw command, channel
-configuration, port range, and startup or shutdown timeouts because NeMo Fabric
-cannot verify or apply those fields to an existing Gateway. Connection and read
+configuration, port range, startup or shutdown timeouts, and the native
+`agents`, `tools`, and `plugins` harness settings because NeMo Fabric cannot
+verify or apply those fields to an existing Gateway. Connection and read
 timeouts and `agent_id` remain valid client-side settings. Releasing an
 attachment closes only NeMo Fabric-owned clients and private connection material; it
 does not stop the Gateway.

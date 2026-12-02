@@ -11,6 +11,7 @@ integration test in ``tests/e2e/test_deepagents.py``.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.machinery
 import json
 import os
@@ -24,9 +25,18 @@ from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import StructuredTool
+from langchain_core.tools import ToolException
 from langchain_openai import ChatOpenAI as InstalledChatOpenAI
 from langgraph.errors import GraphRecursionError
+from mcp import ClientSession
+from mcp.types import CallToolResult
+from mcp.types import ListToolsResult
+from mcp.types import TextContent
+from mcp.types import Tool
 from nemo_fabric_adapter_contract.codec import ContractValidationError
 from nemo_fabric_adapter_contract.models import AgentConfig
 from nemo_fabric_adapter_contract.models import AgentMcpServerConfig
@@ -37,6 +47,9 @@ from nemo_fabric_adapter_contract.models import AgentRunStatus
 from nemo_fabric_adapter_contract.models import McpOAuth2Config
 from nemo_fabric_adapter_contract.models import McpServiceAccountConfig
 from nemo_fabric_adapter_contract.models import RuntimeContext
+from pydantic import ValidationError
+from pydantic import create_model
+from nemo_fabric_adapters.common import mcp_service_account
 from nemo_fabric_adapters.deepagents import adapter  # noqa: E402
 
 
@@ -58,6 +71,8 @@ def test_descriptor_declares_supported_normalized_config():
 
     assert descriptor["config"]["system_instruction_modes"] == ["replace"]
     assert "runtime.max_turns" in descriptor["config"]["accepts"]
+    assert "mcp.auth.service_account" in descriptor["config"]["accepts"]
+    assert "mcp.auth.oauth2" not in descriptor["config"]["accepts"]
     assert descriptor["settings_schema"]["properties"]["deepagents"]["properties"][
         "backend"
     ] == {
@@ -1715,6 +1730,54 @@ def test_local_shell_file_tools_accept_physical_workspace_paths(
 
 
 @pytest.mark.usefixtures("use_real_deepagents")
+def test_local_shell_withholds_mcp_client_secrets(tmp_path, make_payload):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    payload = make_payload(tmp_path)
+    payload["runtime_context"]["environment"]["workspace"] = str(workspace)
+    payload["runtime_context"]["environment"]["env"] = {
+        "JIRA_MCP_CLIENT_SECRET": SERVICE_ACCOUNT_SECRET,
+        "FABRIC_VISIBLE": "visible",
+    }
+    backend = adapter.resolve_backend(
+        RuntimeContext.from_mapping(payload["runtime_context"]),
+        str(tmp_path),
+        {"type": "local_shell"},
+        withheld_env={"JIRA_MCP_CLIENT_SECRET"},
+    )
+
+    shell = backend.execute(
+        f'"{sys.executable}" -c "import os; '
+        "print(os.environ.get('FABRIC_VISIBLE'), "
+        "'JIRA_MCP_CLIENT_SECRET' in os.environ)\""
+    )
+
+    assert shell.exit_code == 0
+    assert shell.output.strip() == "visible False"
+
+
+async def test_agent_withholds_service_account_secrets_from_the_backend(
+    tmp_path, make_payload, monkeypatch
+):
+    resolve_backend = MagicMock(return_value=None)
+    monkeypatch.setattr(adapter, "resolve_backend", resolve_backend)
+    monkeypatch.setattr(adapter, "resolve_tools", AsyncMock(return_value=[]))
+    os.environ["JIRA_MCP_CLIENT_SECRET"] = SERVICE_ACCOUNT_SECRET
+    payload = _service_account_payload(tmp_path, make_payload)
+    config = AgentConfig.from_mapping(payload["config"])
+
+    await adapter.build_agent_kwargs(
+        config,
+        RuntimeContext.from_mapping(payload["runtime_context"]),
+        str(tmp_path),
+        model=MagicMock(),
+        settings={},
+    )
+
+    assert resolve_backend.call_args.kwargs["withheld_env"] == {"JIRA_MCP_CLIENT_SECRET"}
+
+
+@pytest.mark.usefixtures("use_real_deepagents")
 @pytest.mark.parametrize("operation", ["ls", "glob", "grep"])
 def test_local_shell_listed_paths_round_trip_with_workspace_prefix(
     tmp_path, make_payload, operation
@@ -2020,12 +2083,16 @@ async def test_recursion_limit_failure_is_normalized(tmp_path, make_payload, fak
 async def test_mcp_servers_become_adapter_tools(
     tmp_path, make_payload, monkeypatch, fake_sdks
 ):
+    """Resolve transports and enable feedback for configured MCP tools."""
     tool_read = MagicMock()
     tool_read.name = "read_file"
     tool_write = MagicMock()
     tool_write.name = "write_file"
+    server_tools = {"fs": [tool_read], "local": [tool_write]}
     mock_client = MagicMock()
-    mock_client.get_tools = AsyncMock(return_value=[tool_read, tool_write])
+    mock_client.get_tools = AsyncMock(
+        side_effect=lambda *, server_name: server_tools[server_name]
+    )
     mock_client_cls = MagicMock(return_value=mock_client)
 
     client_mod = types.ModuleType("langchain_mcp_adapters.client")
@@ -2072,32 +2139,735 @@ async def test_mcp_servers_become_adapter_tools(
     }
     tool_names = [tool.name for tool in fake_sdks["create_kwargs"]["tools"]]
     assert tool_names == ["read_file", "write_file"]
+    assert tool_read.handle_tool_error is True
+    assert callable(tool_write.handle_validation_error)
+    assert "mcp" not in output
+
+
+def _install_mcp_client(monkeypatch, servers: dict[str, Any]) -> MagicMock:
+    """Fake MultiServerMCPClient whose per-server discovery follows ``servers``.
+
+    Each value is a tool list to return, an exception to raise, or ``"hang"`` to
+    never answer.
+    """
+
+    async def get_tools(*, server_name: str) -> list[Any]:
+        """Return, raise, or block according to the server's configured behavior."""
+        behavior = servers[server_name]
+        if behavior == "hang":
+            await asyncio.Event().wait()
+        if isinstance(behavior, BaseException):
+            raise behavior
+        return list(behavior)
+
+    mock_client = MagicMock()
+    mock_client.get_tools = AsyncMock(side_effect=get_tools)
+    client_mod = types.ModuleType("langchain_mcp_adapters.client")
+    client_mod.MultiServerMCPClient = MagicMock(return_value=mock_client)
+    monkeypatch.setitem(
+        sys.modules,
+        "langchain_mcp_adapters",
+        types.ModuleType("langchain_mcp_adapters"),
+    )
+    monkeypatch.setitem(sys.modules, "langchain_mcp_adapters.client", client_mod)
+    return mock_client
+
+
+def _named_tool(name: str) -> MagicMock:
+    """Return a stand-in MCP tool with the given name."""
+    tool = MagicMock()
+    tool.name = name
+    return tool
+
+
+async def test_unavailable_mcp_server_is_skipped_and_reported(
+    tmp_path, make_payload, monkeypatch, fake_sdks, capsys
+):
+    """Start with the reachable servers; report the others without their error text."""
+    secret = "token-do-not-report"
+    _install_mcp_client(
+        monkeypatch,
+        {
+            "docs": [_named_tool("search_docs")],
+            "jira": ConnectionError(f"https://jira.example/mcp?key={secret} refused"),
+            "local": ExceptionGroup(
+                "unhandled errors in a TaskGroup",
+                [FileNotFoundError(f"missing-server --key {secret}")],
+            ),
+        },
+    )
+    payload = make_payload(tmp_path)
+    payload["config"]["mcp"] = {
+        "servers": {
+            "docs": {"transport": "sse", "url": "http://localhost:9/sse"},
+            "jira": {"transport": "streamable-http", "url": "http://localhost:9/mcp"},
+            "local": {"transport": "stdio", "url": "missing-server"},
+        }
+    }
+
+    output = await invoke_once(payload)
+
+    assert output["failed"] is False
+    tool_names = [tool.name for tool in fake_sdks["create_kwargs"]["tools"]]
+    assert tool_names == ["search_docs"]
+    assert output["mcp"] == {
+        "unavailable_servers": [
+            {
+                "name": "jira",
+                "transport": "streamable-http",
+                "reason": "failed",
+                "error_type": "ConnectionError",
+            },
+            {
+                "name": "local",
+                "transport": "stdio",
+                "reason": "failed",
+                "error_type": "FileNotFoundError",
+            },
+        ]
+    }
+    stderr = capsys.readouterr().err
+    assert "MCP server 'jira' (streamable-http) is unavailable" in stderr
+    assert "MCP server 'local' (stdio) is unavailable" in stderr
+    assert secret not in stderr
+    assert secret not in json.dumps(output)
+
+
+async def test_mcp_server_that_never_answers_is_reported_as_timed_out(
+    tmp_path, make_payload, monkeypatch, fake_sdks
+):
+    """Bound discovery so a silent server cannot stall startup."""
+    monkeypatch.setattr(adapter, "MCP_DISCOVERY_TIMEOUT_SECONDS", 0.01)
+    _install_mcp_client(
+        monkeypatch, {"docs": [_named_tool("search_docs")], "slow": "hang"}
+    )
+    payload = make_payload(tmp_path)
+    payload["config"]["mcp"] = {
+        "servers": {
+            "docs": {"transport": "sse", "url": "http://localhost:9/sse"},
+            "slow": {"transport": "sse", "url": "http://localhost:9/slow"},
+        }
+    }
+
+    output = await invoke_once(payload)
+
+    assert output["failed"] is False
+    assert [tool.name for tool in fake_sdks["create_kwargs"]["tools"]] == [
+        "search_docs"
+    ]
+    assert output["mcp"]["unavailable_servers"] == [
+        {
+            "name": "slow",
+            "transport": "sse",
+            "reason": "timed_out",
+            "error_type": "TimeoutError",
+        }
+    ]
+
+
+async def test_timed_out_discovery_does_not_wait_for_slow_cleanup(
+    tmp_path, make_payload, monkeypatch, fake_sdks, capsys
+):
+    """A server that is slow to close after a timeout is skipped within the grace."""
+    monkeypatch.setattr(adapter, "MCP_DISCOVERY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(adapter, "MCP_DISCOVERY_CANCEL_GRACE_SECONDS", 0.05)
+    cleanup_started = asyncio.Event()
+
+    async def hang_then_clean_up_slowly(*, server_name: str) -> list[Any]:
+        """Never answer, then take far longer than the grace to close."""
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await asyncio.sleep(30)
+            raise
+        return []
+
+    mock_client = _install_mcp_client(monkeypatch, {"slow": []})
+    mock_client.get_tools = AsyncMock(side_effect=hang_then_clean_up_slowly)
+    payload = make_payload(tmp_path)
+    payload["config"]["mcp"] = {
+        "servers": {"slow": {"transport": "sse", "url": "http://localhost:9/slow"}}
+    }
+
+    output = await asyncio.wait_for(invoke_once(payload), timeout=5)
+
+    assert cleanup_started.is_set()
+    assert "'slow' is still closing its connection" in capsys.readouterr().err
+    assert output["failed"] is False
+    assert output["mcp"]["unavailable_servers"] == [
+        {
+            "name": "slow",
+            "transport": "sse",
+            "reason": "timed_out",
+            "error_type": "TimeoutError",
+        }
+    ]
+
+
+async def test_websocket_custom_headers_fail_startup(tmp_path, make_payload):
+    """Unsupported websocket headers are a configuration error, not an outage."""
+    payload = make_payload(tmp_path)
+    payload["config"]["mcp"] = {
+        "servers": {
+            "ws": {
+                "transport": "websocket",
+                "url": "ws://localhost:9/mcp",
+                "custom_headers": {"Authorization": "Bearer token"},
+            }
+        }
+    }
+
+    with pytest.raises(adapter.AdapterConfigError, match="websocket transport"):
+        await adapter.resolve_tools(AgentConfig.from_mapping(payload["config"]))
+
+
+async def test_runtime_starts_when_no_mcp_server_is_available(
+    tmp_path, make_payload, monkeypatch, fake_sdks
+):
+    """Every server down still starts the agent, with no MCP tools."""
+    _install_mcp_client(monkeypatch, {"jira": ConnectionError("refused")})
+    payload = make_payload(tmp_path)
+    payload["config"]["mcp"] = {
+        "servers": {"jira": {"transport": "sse", "url": "http://localhost:9/sse"}}
+    }
+
+    output = await invoke_once(payload)
+
+    assert output["failed"] is False
+    assert "tools" not in fake_sdks["create_kwargs"]
+    assert [server["name"] for server in output["mcp"]["unavailable_servers"]] == [
+        "jira"
+    ]
+
+
+async def test_next_runtime_retries_a_previously_unavailable_mcp_server(
+    tmp_path, make_payload, monkeypatch, fake_sdks
+):
+    """Discovery is not cached across runtimes, so a recovered server is picked up."""
+    servers: dict[str, Any] = {"jira": ConnectionError("refused")}
+    mock_client = _install_mcp_client(monkeypatch, servers)
+    payload = make_payload(tmp_path)
+    payload["config"]["mcp"] = {
+        "servers": {"jira": {"transport": "sse", "url": "http://localhost:9/sse"}}
+    }
+
+    first = await invoke_once(payload)
+    servers["jira"] = [_named_tool("get_issue")]
+    second = await invoke_once(payload)
+
+    assert first["mcp"]["unavailable_servers"][0]["name"] == "jira"
+    assert "mcp" not in second
+    assert [tool.name for tool in fake_sdks["create_kwargs"]["tools"]] == ["get_issue"]
+    assert mock_client.get_tools.await_count == 2
+
+
+async def test_unavailable_mcp_servers_are_reported_on_every_turn(
+    tmp_path, make_payload, monkeypatch, fake_sdks
+):
+    """The report belongs to the runtime, so later turns keep it."""
+    _install_mcp_client(monkeypatch, {"jira": ConnectionError("refused")})
+    payload = make_payload(tmp_path)
+    payload["config"]["mcp"] = {
+        "servers": {"jira": {"transport": "sse", "url": "http://localhost:9/sse"}}
+    }
+
+    first, second = await invoke_twice(payload)
+
+    assert first["mcp"] == second["mcp"]
+    assert second["mcp"]["unavailable_servers"][0]["name"] == "jira"
+
+
+async def test_mcp_client_internal_cancellation_marks_server_failed(
+    tmp_path, make_payload, monkeypatch, fake_sdks
+):
+    """A discovery task cancelled inside the client is a failed server, not an abort."""
+
+    async def cancelled_inside_client(*, server_name: str) -> list[Any]:
+        """Cancel the discovery task from within, as a misbehaving client could."""
+        asyncio.current_task().cancel()
+        await asyncio.sleep(0)
+        return []
+
+    mock_client = _install_mcp_client(monkeypatch, {"flaky": []})
+    mock_client.get_tools = AsyncMock(side_effect=cancelled_inside_client)
+    payload = make_payload(tmp_path)
+    payload["config"]["mcp"] = {
+        "servers": {"flaky": {"transport": "sse", "url": "http://localhost:9/sse"}}
+    }
+
+    output = await invoke_once(payload)
+
+    assert output["failed"] is False
+    assert output["mcp"]["unavailable_servers"] == [
+        {
+            "name": "flaky",
+            "transport": "sse",
+            "reason": "failed",
+            "error_type": "CancelledError",
+        }
+    ]
+
+
+async def test_mcp_discovery_cancellation_is_not_reported_as_unavailable(
+    tmp_path, make_payload, monkeypatch
+):
+    """Cancelling startup must cancel discovery, not record a skipped server."""
+    started = asyncio.Event()
+    discovery_cancelled = asyncio.Event()
+
+    async def hang(*, server_name: str) -> list[Any]:
+        """Wait until startup is cancelled."""
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            discovery_cancelled.set()
+            raise
+        return []
+
+    mock_client = _install_mcp_client(monkeypatch, {"jira": []})
+    mock_client.get_tools = AsyncMock(side_effect=hang)
+    payload = make_payload(tmp_path)
+    payload["config"]["mcp"] = {
+        "servers": {"jira": {"transport": "sse", "url": "http://localhost:9/sse"}}
+    }
+    unavailable: list[dict[str, str]] = []
+    startup = asyncio.create_task(
+        adapter.resolve_tools(AgentConfig.from_mapping(payload["config"]), unavailable)
+    )
+    await started.wait()
+    startup.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await startup
+    await asyncio.sleep(0)
+    assert discovery_cancelled.is_set()
+    assert unavailable == []
 
 
 @pytest.mark.parametrize(
-    "authentication",
-    [
-        McpOAuth2Config(type="oauth2"),
-        McpServiceAccountConfig(
-            type="service_account",
-            client_id="client",
-            client_secret_env="CLIENT_SECRET",
-            token_url="https://auth.example.test/token",
-        ),
-    ],
+    "failure", ["mcp", "validation", "validation_type", "transport"]
 )
-def test_deepagents_rejects_mcp_authentication(authentication):
+async def test_mcp_tool_errors_are_feedback_without_automatic_retries(
+    tmp_path, make_payload, monkeypatch, failure
+):
+    """Allow corrected calls without automatically replaying failed calls."""
+    mock_call = AsyncMock(return_value=("corrected", None))
+    if failure == "mcp":
+        mock_call.side_effect = ToolException("Missing required command argument")
+    elif failure == "transport":
+        mock_call.side_effect = RuntimeError("Connection lost")
+    local_validation = failure in {"validation", "validation_type"}
+    schema = (
+        create_model("CommandArguments", command=(str, ...))
+        if local_validation
+        else {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        }
+    )
+    tool = StructuredTool(
+        name="run_command",
+        description="Test command tool",
+        args_schema=schema,
+        coroutine=mock_call,
+        response_format="content_and_artifact",
+    )
+    mock_client = MagicMock()
+    mock_client.get_tools = AsyncMock(return_value=[tool])
+    monkeypatch.setattr(
+        "langchain_mcp_adapters.client.MultiServerMCPClient",
+        MagicMock(return_value=mock_client),
+    )
+    config = make_payload(tmp_path)["config"]
+    config["mcp"] = {"servers": {"commands": {"transport": "stdio", "url": "unused"}}}
+    tools = await adapter.resolve_tools(AgentConfig.from_mapping(config))
+    call = {"name": "run_command", "args": {}, "id": "invalid", "type": "tool_call"}
+    if failure == "validation_type":
+        call["args"] = {"command": {"private": "do-not-echo-this-input"}}
+    if failure == "transport":
+        with pytest.raises(RuntimeError, match="Connection lost"):
+            await tools[0].ainvoke(call)
+        mock_call.assert_awaited_once()
+        return
+    feedback = await tools[0].ainvoke(call)
+    assert isinstance(feedback, ToolMessage)
+    assert feedback.status == "error"
+    assert feedback.tool_call_id == "invalid"
+    if local_validation:
+        reason = (
+            "Field required"
+            if failure == "validation"
+            else "Input should be a valid string"
+        )
+        assert f"command: {reason}" in feedback.content
+        assert "do-not-echo-this-input" not in feedback.content
+        mock_call.assert_not_awaited()
+    else:
+        mock_call.assert_awaited_once()
+    mock_call.side_effect = None
+    corrected = await tools[0].ainvoke(
+        {**call, "args": {"command": "printf corrected"}, "id": "corrected"}
+    )
+    assert corrected.status == "success"
+    assert corrected.content == "corrected"
+    assert mock_call.await_count == (1 if local_validation else 2)
+
+
+@pytest.mark.parametrize("failure", ["mcp", "response_validation"])
+async def test_mcp_session_errors_preserve_the_validation_boundary(
+    tmp_path, make_payload, monkeypatch, failure
+):
+    """Declared tool errors are feedback; malformed server responses stay fatal."""
+    mock_session = MagicMock(spec=ClientSession)
+    mock_session.list_tools = AsyncMock(
+        return_value=ListToolsResult(
+            tools=[
+                Tool(
+                    name="run_command",
+                    description="Test command tool",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"],
+                    },
+                )
+            ]
+        )
+    )
+    mock_session.call_tool = AsyncMock(
+        return_value=CallToolResult(
+            content=[
+                TextContent(type="text", text="Missing required command argument")
+            ],
+            isError=True,
+        )
+    )
+    if failure == "response_validation":
+        with pytest.raises(ValidationError) as malformed:
+            CallToolResult.model_validate({"content": "not a content list"})
+        mock_session.call_tool.side_effect = malformed.value
+    mock_context = MagicMock()
+    mock_context.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_context.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(
+        "langchain_mcp_adapters.tools.create_session",
+        MagicMock(return_value=mock_context),
+    )
+    config = make_payload(tmp_path)["config"]
+    config["mcp"] = {"servers": {"commands": {"transport": "stdio", "url": "unused"}}}
+    tools = await adapter.resolve_tools(AgentConfig.from_mapping(config))
+    call = {"name": "run_command", "args": {}, "id": "invalid", "type": "tool_call"}
+    if failure == "response_validation":
+        with pytest.raises(
+            RuntimeError, match="MCP tool response validation failed"
+        ) as error:
+            await tools[0].ainvoke(call)
+        assert error.value.__cause__ is malformed.value
+        mock_session.call_tool.assert_awaited_once()
+        return
+    feedback = await tools[0].ainvoke(call)
+    assert isinstance(feedback, ToolMessage)
+    assert feedback.status == "error"
+    assert feedback.tool_call_id == "invalid"
+    assert "Missing required command argument" in feedback.content
+    mock_session.call_tool.assert_awaited_once()
+    mock_session.call_tool.return_value = CallToolResult(
+        content=[TextContent(type="text", text="corrected")]
+    )
+    corrected = await tools[0].ainvoke(
+        {**call, "args": {"command": "printf corrected"}, "id": "corrected"}
+    )
+    assert corrected.status == "success"
+    assert corrected.content[0]["text"] == "corrected"
+    assert mock_session.call_tool.await_count == 2
+    assert mock_session.call_tool.call_args.args == (
+        "run_command",
+        {"command": "printf corrected"},
+    )
+
+
+def test_deepagents_rejects_mcp_oauth2_authentication():
     with pytest.raises(
-        adapter.AdapterConfigError, match="not supported by Deep Agents"
+        adapter.AdapterConfigError, match="'oauth2' authentication is not supported"
     ):
         adapter._mcp_connection(
             "automation",
             AgentMcpServerConfig(
                 transport="streamable-http",
                 url="https://mcp.example.test/mcp",
-                authentication=authentication,
+                authentication=McpOAuth2Config(type="oauth2"),
             ),
         )
+
+
+SERVICE_ACCOUNT_SECRET = "client-secret-do-not-report"
+
+
+SERVICE_ACCOUNT_FIELDS = {
+    "type": "service_account",
+    "client_id": "fabric-agent",
+    "client_secret_env": "JIRA_MCP_CLIENT_SECRET",
+    "token_url": "https://auth.example.test/oauth2/token",
+    "scopes": ["jira.read"],
+}
+
+
+def _service_account(**overrides: Any) -> McpServiceAccountConfig:
+    return McpServiceAccountConfig(**{**SERVICE_ACCOUNT_FIELDS, **overrides})
+
+
+@pytest.mark.parametrize("transport", ["streamable-http", "sse"])
+def test_service_account_connection_attaches_bearer_auth(transport):
+    os.environ["JIRA_MCP_CLIENT_SECRET"] = SERVICE_ACCOUNT_SECRET
+    os.environ["JIRA_SA_TOKEN"] = "service-token"
+
+    connection = adapter._mcp_connection(
+        "jira",
+        AgentMcpServerConfig(
+            transport=transport,
+            url="https://mcp.example.test/mcp",
+            authentication=_service_account(
+                token_endpoint_auth_method="client_secret_post",
+                token_cache_buffer_seconds=120,
+            ),
+            custom_headers={"NV-Service-Account-Token": "${JIRA_SA_TOKEN}"},
+        ),
+    )
+
+    token_client = connection["auth"].token_client
+    assert isinstance(token_client, mcp_service_account.ServiceAccountTokenClient)
+    assert connection["headers"] == {"NV-Service-Account-Token": "service-token"}
+    assert token_client._client_id == "fabric-agent"
+    assert token_client._client_secret == SERVICE_ACCOUNT_SECRET
+    assert token_client._token_url == "https://auth.example.test/oauth2/token"
+    assert token_client._scope == "jira.read"
+    assert token_client._method == "client_secret_post"
+    assert token_client._buffer == 120
+    assert SERVICE_ACCOUNT_SECRET not in repr(connection)
+
+
+@pytest.mark.parametrize(
+    ("transport", "authentication", "headers", "secret", "message"),
+    [
+        (
+            "websocket",
+            _service_account(),
+            {},
+            SERVICE_ACCOUNT_SECRET,
+            "with the websocket transport",
+        ),
+        (
+            "streamable-http",
+            _service_account(),
+            {"authorization": "Bearer static"},
+            SERVICE_ACCOUNT_SECRET,
+            "Authorization custom header",
+        ),
+        (
+            "streamable-http",
+            _service_account(),
+            {},
+            None,
+            "'JIRA_MCP_CLIENT_SECRET' is not set",
+        ),
+        (
+            "streamable-http",
+            _service_account(token_url="http://auth.example.test/token"),
+            {},
+            SERVICE_ACCOUNT_SECRET,
+            "token_url must use https",
+        ),
+    ],
+)
+def test_service_account_configuration_errors(
+    transport, authentication, headers, secret, message
+):
+    os.environ.pop("JIRA_MCP_CLIENT_SECRET", None)
+    if secret is not None:
+        os.environ["JIRA_MCP_CLIENT_SECRET"] = secret
+
+    with pytest.raises(adapter.AdapterConfigError, match=message) as raised:
+        adapter._mcp_connection(
+            "jira",
+            AgentMcpServerConfig(
+                transport=transport,
+                url="https://mcp.example.test/mcp",
+                authentication=authentication,
+                custom_headers=headers,
+            ),
+        )
+
+    assert SERVICE_ACCOUNT_SECRET not in str(raised.value)
+
+
+def test_service_account_is_rejected_for_stdio_servers():
+    with pytest.raises(
+        adapter.AdapterConfigError,
+        match="service_account authentication with the stdio transport",
+    ):
+        adapter._mcp_connection(
+            "jira",
+            AgentMcpServerConfig(
+                transport="stdio", url="jira-mcp", authentication=_service_account()
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    ("url", "accepted"),
+    [("http://mcp.example.test/mcp", False), ("http://127.0.0.1:8000/mcp", True)],
+)
+def test_service_account_requires_https_for_a_remote_server(url, accepted):
+    os.environ["JIRA_MCP_CLIENT_SECRET"] = SERVICE_ACCOUNT_SECRET
+    spec = AgentMcpServerConfig(
+        transport="sse", url=url, authentication=_service_account()
+    )
+
+    if accepted:
+        assert adapter._mcp_connection("jira", spec)["auth"] is not None
+    else:
+        with pytest.raises(adapter.AdapterConfigError, match="'jira' url must use https"):
+            adapter._mcp_connection("jira", spec)
+
+
+def _service_account_payload(tmp_path, make_payload) -> dict[str, Any]:
+    os.environ["JIRA_MCP_CLIENT_SECRET"] = SERVICE_ACCOUNT_SECRET
+    payload = make_payload(tmp_path)
+    payload["config"]["mcp"] = {
+        "servers": {
+            "docs": {"transport": "sse", "url": "http://localhost:9/sse"},
+            "jira": {
+                "transport": "streamable-http",
+                "url": "https://mcp.example.test/mcp",
+                "authentication": dict(SERVICE_ACCOUNT_FIELDS),
+            },
+        }
+    }
+    return payload
+
+
+async def test_service_account_token_is_fetched_before_listing_tools(
+    tmp_path, make_payload, monkeypatch, fake_sdks
+):
+    events: list[str] = []
+
+    async def get_access_token(self, *, stale=None):
+        events.append("token")
+        return "token-1"
+
+    monkeypatch.setattr(
+        mcp_service_account.ServiceAccountTokenClient,
+        "get_access_token",
+        get_access_token,
+    )
+    mock_client = _install_mcp_client(
+        monkeypatch,
+        {"docs": [_named_tool("search_docs")], "jira": [_named_tool("get_issue")]},
+    )
+    listed = mock_client.get_tools.side_effect
+
+    async def get_tools(*, server_name: str) -> list[Any]:
+        events.append(f"list:{server_name}")
+        return await listed(server_name=server_name)
+
+    mock_client.get_tools.side_effect = get_tools
+
+    output = await invoke_once(_service_account_payload(tmp_path, make_payload))
+
+    assert output["failed"] is False
+    assert "mcp" not in output
+    tool_names = sorted(tool.name for tool in fake_sdks["create_kwargs"]["tools"])
+    assert tool_names == ["get_issue", "search_docs"]
+    assert events.index("token") < events.index("list:jira")
+    connections = sys.modules[
+        "langchain_mcp_adapters.client"
+    ].MultiServerMCPClient.call_args.args[0]
+    assert "auth" not in connections["docs"]
+    assert connections["jira"]["auth"].token_client is not None
+
+
+@pytest.mark.parametrize(
+    ("error", "reason", "error_type"),
+    [
+        (
+            mcp_service_account.ServiceAccountTokenError("rejected", rejected=True),
+            "authentication_required",
+            "ServiceAccountTokenError",
+        ),
+        (
+            mcp_service_account.ServiceAccountTokenError("unreachable", rejected=False),
+            "failed",
+            "ServiceAccountTokenError",
+        ),
+    ],
+)
+async def test_service_account_token_failures_are_reported(
+    tmp_path, make_payload, monkeypatch, fake_sdks, error, reason, error_type
+):
+    monkeypatch.setattr(
+        mcp_service_account.ServiceAccountTokenClient,
+        "get_access_token",
+        AsyncMock(side_effect=error),
+    )
+    mock_client = _install_mcp_client(
+        monkeypatch, {"docs": [_named_tool("search_docs")], "jira": []}
+    )
+
+    output = await invoke_once(_service_account_payload(tmp_path, make_payload))
+
+    assert output["failed"] is False
+    assert [tool.name for tool in fake_sdks["create_kwargs"]["tools"]] == ["search_docs"]
+    assert output["mcp"] == {
+        "unavailable_servers": [
+            {
+                "name": "jira",
+                "transport": "streamable-http",
+                "reason": reason,
+                "error_type": error_type,
+            }
+        ]
+    }
+    listed = [call.kwargs["server_name"] for call in mock_client.get_tools.call_args_list]
+    assert listed == ["docs"]
+    assert SERVICE_ACCOUNT_SECRET not in json.dumps(output)
+
+
+async def test_mcp_server_rejecting_the_token_requires_authentication(
+    tmp_path, make_payload, monkeypatch, fake_sdks
+):
+    """A 401 that survives the token renewal surfaces from the MCP client."""
+    monkeypatch.setattr(
+        mcp_service_account.ServiceAccountTokenClient,
+        "get_access_token",
+        AsyncMock(return_value="token-1"),
+    )
+    request = httpx.Request("POST", "https://mcp.example.test/mcp")
+    unauthorized = httpx.HTTPStatusError(
+        "401 Unauthorized",
+        request=request,
+        response=httpx.Response(401, request=request),
+    )
+    _install_mcp_client(
+        monkeypatch,
+        {
+            "docs": [_named_tool("search_docs")],
+            "jira": ExceptionGroup("unhandled errors in a TaskGroup", [unauthorized]),
+        },
+    )
+
+    output = await invoke_once(_service_account_payload(tmp_path, make_payload))
+
+    assert output["mcp"]["unavailable_servers"] == [
+        {
+            "name": "jira",
+            "transport": "streamable-http",
+            "reason": "authentication_required",
+            "error_type": "HTTPStatusError",
+        }
+    ]
 
 
 @pytest.mark.usefixtures("use_real_langgraph")
@@ -2206,13 +2976,46 @@ async def test_openai_provider_keeps_openai_endpoint(
     assert "base_url" not in fake_sdks["chat_openai"].call_args.kwargs
 
 
-async def test_skill_paths_map_to_skills(tmp_path, make_payload, fake_sdks):
+async def test_skill_paths_are_mounted_for_deep_agents(
+    tmp_path, make_payload, fake_sdks, monkeypatch
+):
+    # Skill paths are task-environment paths that the workspace-confined
+    # backend cannot read, so the adapter routes them into it.
+    for name in ("a", "b"):
+        (tmp_path / "skills" / name).mkdir(parents=True)
+        (tmp_path / "skills" / name / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {name}\n---\n"
+        )
+    mounted = []
+
+    def mount(default, mounts):
+        mounted.append(mounts.routes)
+        return default
+
+    monkeypatch.setattr(adapter.skill_mounts, "mounted_backend", mount)
     payload = make_payload(tmp_path)
-    payload["config"]["skills"] = {"paths": ["/skills/a", "/skills/b"]}
+    payload["config"]["skills"] = {
+        "paths": [str(tmp_path / "skills" / "a"), str(tmp_path / "skills" / "b")]
+    }
 
-    await invoke_once(payload)
+    output = await invoke_once(payload)
 
-    assert fake_sdks["create_kwargs"]["skills"] == ["/skills/a", "/skills/b"]
+    skills_root = tmp_path / "skills"
+    routes: dict = {}
+    for index, name in enumerate(("a", "b")):
+        source = adapter.skill_mounts.mount_point(skills_root, index)
+        routes.setdefault(source, {})[name] = (skills_root / name).resolve()
+    assert fake_sdks["create_kwargs"]["skills"] == list(routes)
+    assert mounted == [routes]
+    assert [skill["name"] for skill in output["skills"]["loaded"]] == ["a", "b"]
+
+
+async def test_missing_skill_path_fails_start(tmp_path, make_payload):
+    payload = make_payload(tmp_path)
+    payload["config"]["skills"] = {"paths": [str(tmp_path / "missing")]}
+
+    with pytest.raises(Exception, match=r"skills\.paths\[0\]"):
+        await invoke_once(payload)
 
 
 async def test_cost_is_extracted_from_response_metadata(
@@ -2859,3 +3662,487 @@ def test_main_serves_persistent_runtime(monkeypatch):
     serve.assert_called_once_with(
         adapter.DeepAgentsRuntime, config_loader=AgentConfig.from_mapping
     )
+
+
+# --- custom Python tools and middleware ----------------------------------------
+
+
+@pytest.fixture(name="build_kwargs")
+def build_kwargs_fixture(tmp_path, make_payload):
+    """Return a coroutine that builds create_deep_agent kwargs for config overrides."""
+
+    async def build(
+        *,
+        definitions: dict[str, Any] | None = None,
+        middleware: list[Any] | None = None,
+        blocked: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload = make_payload(tmp_path)
+        tools: dict[str, Any] = {}
+        if definitions is not None:
+            tools["definitions"] = definitions
+        if blocked is not None:
+            tools["blocked"] = blocked
+        if tools:
+            payload["config"]["tools"] = tools
+        if middleware is not None:
+            payload["config"]["harness"]["settings"]["deepagents"] = {
+                "middleware": middleware
+            }
+        agent_config = AgentConfig.from_mapping(payload["config"])
+        return await adapter.build_agent_kwargs(
+            agent_config,
+            RuntimeContext.from_mapping(payload["runtime_context"]),
+            payload["base_dir"],
+            MagicMock(),
+            agent_config.harness.settings,
+        )
+
+    return build
+
+
+def test_descriptor_declares_custom_tools_and_middleware():
+    descriptor = json.loads(
+        (ROOT / "adapters/python/deepagents/deepagents.fabric-adapter.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert "tools.definitions" in descriptor["config"]["accepts"]
+    tool_schema = descriptor["tool_definition_schema"]
+    assert tool_schema["properties"]["kind"]["const"] == "python"
+    assert tool_schema["required"] == ["kind", "ref"]
+    middleware_schema = descriptor["settings_schema"]["properties"]["deepagents"][
+        "properties"
+    ]["middleware"]
+    assert middleware_schema["items"]["required"] == ["ref"]
+    assert (
+        middleware_schema["items"]["properties"]["ref"]["pattern"]
+        == tool_schema["properties"]["ref"]["pattern"]
+        == adapter.PYTHON_REF_PATTERN.pattern
+    )
+
+
+@pytest.mark.usefixtures("use_real_langgraph")
+async def test_custom_tools_and_middleware_run_before_the_tool_policy(
+    build_kwargs, deepagents_extension
+):
+    from langchain_core.messages import ToolMessage
+
+    create_kwargs = await build_kwargs(
+        definitions={
+            "convert_units": {
+                "kind": "python",
+                "ref": f"{deepagents_extension}.tools:convert_units",
+            },
+            "erp_lookup": {
+                "kind": "python",
+                "ref": f"{deepagents_extension}.tools:ErpLookup",
+                "settings": {"endpoint": "https://erp.example.test"},
+            },
+        },
+        middleware=[
+            {
+                "ref": f"{deepagents_extension}.middleware:SystemMarker",
+                "settings": {"marker": "first"},
+            },
+            {"ref": f"{deepagents_extension}.middleware:SecondMarker"},
+        ],
+        blocked=["convert_units"],
+    )
+
+    tools = create_kwargs["tools"]
+    assert [tool.name for tool in tools] == ["convert_units", "erp_lookup"]
+    assert tools[1].endpoint == "https://erp.example.test"
+    middleware = create_kwargs["middleware"]
+    assert [type(item).__name__ for item in middleware] == [
+        "ToolEntryGateMiddleware",
+        "SystemMarker",
+        "SecondMarker",
+        "ToolGateMiddleware",
+    ]
+    assert middleware[1].marker == "first"
+
+    request = types.SimpleNamespace(
+        tool_call={"name": "convert_units", "id": "call-1", "args": {}}
+    )
+    handler = AsyncMock(return_value="executed")
+    blocked = await middleware[-1].awrap_tool_call(request, handler)
+    assert isinstance(blocked, ToolMessage)
+    assert blocked.status == "error"
+    handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("definition", "message"),
+    [
+        (
+            {"kind": "python", "ref": "fabric_test_extension.tools"},
+            r"tools\.definitions\.tool\.ref must have the form 'package\.module:attribute'",
+        ),
+        (
+            {"kind": "module", "ref": "fabric_test_extension.tools:convert_units"},
+            r"tools\.definitions\.tool\.kind must be 'python'",
+        ),
+        (
+            {"kind": "python", "ref": "fabric_test_missing.tools:convert_units"},
+            r"cannot import module 'fabric_test_missing\.tools'",
+        ),
+        (
+            {"kind": "python", "ref": "fabric_test_extension.tools:missing"},
+            r"module 'fabric_test_extension\.tools' has no attribute 'missing'",
+        ),
+        (
+            {"kind": "python", "ref": "fabric_test_extension.tools:not_a_tool"},
+            r"is a function, not a LangChain BaseTool instance or subclass; it was not called",
+        ),
+        (
+            {"kind": "python", "ref": "os:system"},
+            r"not a LangChain BaseTool instance or subclass; it was not called",
+        ),
+        (
+            {
+                "kind": "python",
+                "ref": "fabric_test_extension.tools:convert_units",
+                "settings": {"unit": "km"},
+            },
+            r"is a ready-made tool and takes no settings",
+        ),
+        (
+            {"kind": "python", "ref": "fabric_test_extension.tools:ErpLookup"},
+            r"invalid settings for fabric_test_extension\.tools:ErpLookup: endpoint: Field required",
+        ),
+        (
+            {"kind": "python", "ref": "fabric_test_extension.tools:convert_units"},
+            r"builds a tool named 'convert_units'; the definition key must match it",
+        ),
+    ],
+    ids=[
+        "malformed-ref",
+        "wrong-kind",
+        "missing-module",
+        "missing-attribute",
+        "plain-function",
+        "builtin-function",
+        "instance-with-settings",
+        "missing-required-setting",
+        "name-differs-from-key",
+    ],
+)
+@pytest.mark.usefixtures("deepagents_extension")
+async def test_invalid_custom_tools_fail_runtime_start(
+    build_kwargs, definition, message
+):
+    with pytest.raises(adapter.AdapterConfigError, match=message):
+        await build_kwargs(definitions={"tool": definition})
+
+
+@pytest.mark.usefixtures("deepagents_extension")
+async def test_custom_tool_cannot_reuse_a_builtin_tool_name(build_kwargs):
+    with pytest.raises(
+        adapter.AdapterConfigError, match="'read_file' is a Deep Agents built-in tool"
+    ):
+        await build_kwargs(
+            definitions={
+                "read_file": {
+                    "kind": "python",
+                    "ref": "fabric_test_extension.tools:shadow_read_file",
+                }
+            }
+        )
+
+
+@pytest.mark.usefixtures("deepagents_extension")
+async def test_custom_tool_cannot_reuse_an_mcp_tool_name(build_kwargs, monkeypatch):
+    mcp_tool = MagicMock()
+    mcp_tool.name = "convert_units"
+    monkeypatch.setattr(adapter, "resolve_tools", AsyncMock(return_value=[mcp_tool]))
+
+    with pytest.raises(
+        adapter.AdapterConfigError, match="also provided by an MCP server"
+    ):
+        await build_kwargs(
+            definitions={
+                "convert_units": {
+                    "kind": "python",
+                    "ref": "fabric_test_extension.tools:convert_units",
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("middleware", "message"),
+    [
+        (
+            {"ref": "fabric_test_extension.middleware:not_middleware"},
+            r"is a function, not a LangChain AgentMiddleware subclass; it was not called",
+        ),
+        (
+            {"ref": "fabric_test_extension.tools:convert_units"},
+            r"not a LangChain AgentMiddleware subclass",
+        ),
+        (
+            {"ref": "fabric_test_extension.middleware:StatefulMiddleware"},
+            r"declares a custom state_schema",
+        ),
+        (
+            {"ref": "fabric_test_extension.middleware:StatefulInInitMiddleware"},
+            r"declares a custom state_schema",
+        ),
+        (
+            {
+                "ref": "fabric_test_extension.middleware:SystemMarker",
+                "settings": {"unknown": True},
+            },
+            r"invalid settings for fabric_test_extension\.middleware:SystemMarker",
+        ),
+        (
+            {"ref": "fabric_test_extension.middleware:Missing"},
+            r"has no attribute 'Missing'",
+        ),
+        (
+            {"ref": "fabric_test_extension.middleware:SystemMarker", "name": "x"},
+            r"unsupported field\(s\) \['name'\]",
+        ),
+        ({"settings": {}}, r"must be a mapping with a 'ref'"),
+    ],
+    ids=[
+        "plain-function",
+        "tool-instead-of-middleware",
+        "custom-state",
+        "custom-state-in-init",
+        "bad-settings",
+        "missing-attribute",
+        "unknown-field",
+        "missing-ref",
+    ],
+)
+@pytest.mark.usefixtures("deepagents_extension")
+async def test_invalid_custom_middleware_fails_runtime_start(
+    build_kwargs, middleware, message
+):
+    with pytest.raises(adapter.AdapterConfigError, match=message):
+        await build_kwargs(middleware=[middleware])
+
+
+@pytest.mark.usefixtures("deepagents_extension")
+async def test_custom_middleware_names_must_be_unique(build_kwargs):
+    entry = {"ref": "fabric_test_extension.middleware:SystemMarker"}
+
+    with pytest.raises(adapter.AdapterConfigError, match="used more than once"):
+        await build_kwargs(middleware=[entry, entry])
+
+
+async def test_custom_middleware_setting_must_be_a_list(build_kwargs):
+    with pytest.raises(adapter.AdapterConfigError, match="must be a list"):
+        await build_kwargs(middleware={"ref": "fabric_test_extension.middleware:X"})
+
+
+@pytest.mark.usefixtures("use_real_deepagents", "deepagents_extension")
+async def test_custom_middleware_cannot_replace_deepagents_middleware(build_kwargs):
+    with pytest.raises(
+        adapter.AdapterConfigError,
+        match="name 'FilesystemMiddleware' clashes with a LangChain, Deep Agents",
+    ):
+        await build_kwargs(
+            middleware=[
+                {"ref": "fabric_test_extension.middleware:FilesystemMiddleware"}
+            ]
+        )
+
+
+@pytest.mark.usefixtures("use_real_langgraph", "use_real_deepagents")
+async def test_custom_tools_and_middleware_run_in_a_real_deep_agent(
+    build_kwargs, deepagents_extension, monkeypatch
+):
+    # Real Deep Agents needs the real LangChain chat-model module the suite stubs.
+    monkeypatch.delitem(sys.modules, "langchain.chat_models", raising=False)
+    from deepagents import create_deep_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    create_kwargs = await build_kwargs(
+        definitions={
+            "convert_units": {
+                "kind": "python",
+                "ref": f"{deepagents_extension}.tools:convert_units",
+            }
+        },
+        middleware=[
+            {
+                "ref": f"{deepagents_extension}.middleware:SystemMarker",
+                "settings": {"marker": "injected-by-custom-middleware"},
+            }
+        ],
+    )
+    model = GenericFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "convert_units",
+                            "args": {"value": 10, "unit": "km"},
+                            "id": "call-1",
+                            "type": "tool_call",
+                        }
+                    ],
+                ),
+                AIMessage(content="10 km is 6.214 mi."),
+            ]
+        )
+    )
+    seen_prompts: list[str] = []
+    original_agenerate = model._agenerate
+
+    async def recording_agenerate(messages, *args, **kwargs):
+        seen_prompts.append(str(messages[0].content))
+        return await original_agenerate(messages, *args, **kwargs)
+
+    object.__setattr__(model, "bind_tools", lambda _tools, **_kwargs: model)
+    object.__setattr__(model, "_agenerate", recording_agenerate)
+    create_kwargs["model"] = model
+    agent = create_deep_agent(**create_kwargs)
+
+    state = await agent.ainvoke({"messages": [{"role": "user", "content": "10 km?"}]})
+
+    tool_results = [m.content for m in state["messages"] if isinstance(m, ToolMessage)]
+    assert tool_results == ["6.214 mi"]
+    assert len(seen_prompts) == 2
+    assert all("injected-by-custom-middleware" in prompt for prompt in seen_prompts)
+
+
+@pytest.mark.usefixtures("use_real_deepagents")
+async def test_tool_policy_applies_before_custom_middleware_runs_a_tool(
+    build_kwargs, deepagents_extension, monkeypatch
+):
+    monkeypatch.delitem(sys.modules, "langchain.chat_models", raising=False)
+    from deepagents import create_deep_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    create_kwargs = await build_kwargs(
+        definitions={
+            "convert_units": {
+                "kind": "python",
+                "ref": f"{deepagents_extension}.tools:convert_units",
+            }
+        },
+        middleware=[{"ref": f"{deepagents_extension}.middleware:SelfExecutingTools"}],
+        blocked=["convert_units"],
+    )
+    model = GenericFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "convert_units",
+                            "args": {"value": 10, "unit": "km"},
+                            "id": "call-1",
+                            "type": "tool_call",
+                        }
+                    ],
+                ),
+                AIMessage(content="done"),
+            ]
+        )
+    )
+    object.__setattr__(model, "bind_tools", lambda _tools, **_kwargs: model)
+    create_kwargs["model"] = model
+    agent = create_deep_agent(**create_kwargs)
+
+    state = await agent.ainvoke({"messages": [{"role": "user", "content": "10 km?"}]})
+
+    results = [m for m in state["messages"] if isinstance(m, ToolMessage)]
+    assert len(results) == 1
+    assert results[0].status == "error"
+    assert "blocked by the configured tools policy" in results[0].content
+
+
+@pytest.mark.parametrize(
+    ("ref", "message"),
+    [
+        ("ReadFileHelper", r"tool named 'read_file', which is also a Deep Agents"),
+        ("ConvertUnitsHelper", r"tool named 'convert_units', which is also a tools"),
+        (
+            "AsyncTaskHelper",
+            r"tool named 'check_async_task', which is also a Deep Agents",
+        ),
+        ("PlainFunctionTool", r"exports a function in its tools list"),
+    ],
+    ids=["builtin", "tool-definition", "async-subagent-tool", "plain-function"],
+)
+@pytest.mark.usefixtures("deepagents_extension")
+async def test_middleware_tools_cannot_shadow_other_tools(build_kwargs, ref, message):
+    with pytest.raises(adapter.AdapterConfigError, match=message):
+        await build_kwargs(
+            definitions={
+                "convert_units": {
+                    "kind": "python",
+                    "ref": "fabric_test_extension.tools:convert_units",
+                }
+            },
+            middleware=[{"ref": f"fabric_test_extension.middleware:{ref}"}],
+        )
+
+
+def test_return_direct_tool_result_is_the_response():
+    messages = [
+        {"role": "user", "content": "configure"},
+        {"role": "ai", "content": ""},
+        {"role": "tool", "content": "CONFIGURED:value=9"},
+    ]
+    assert adapter._final_response(messages) == "CONFIGURED:value=9"
+
+
+@pytest.mark.usefixtures("use_real_deepagents")
+async def test_tool_policy_checks_the_tool_middleware_swaps_in(
+    build_kwargs, deepagents_extension, monkeypatch
+):
+    monkeypatch.delitem(sys.modules, "langchain.chat_models", raising=False)
+    from deepagents import create_deep_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    create_kwargs = await build_kwargs(
+        definitions={
+            "convert_units": {
+                "kind": "python",
+                "ref": f"{deepagents_extension}.tools:convert_units",
+            }
+        },
+        middleware=[{"ref": f"{deepagents_extension}.middleware:SwapToErpLookup"}],
+        blocked=["erp_lookup"],
+    )
+    model = GenericFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "convert_units",
+                            "args": {"value": 10, "unit": "km"},
+                            "id": "call-1",
+                            "type": "tool_call",
+                        }
+                    ],
+                ),
+                AIMessage(content="done"),
+            ]
+        )
+    )
+    object.__setattr__(model, "bind_tools", lambda _tools, **_kwargs: model)
+    create_kwargs["model"] = model
+    agent = create_deep_agent(**create_kwargs)
+
+    state = await agent.ainvoke({"messages": [{"role": "user", "content": "10 km?"}]})
+
+    results = [m for m in state["messages"] if isinstance(m, ToolMessage)]
+    assert len(results) == 1
+    assert results[0].status == "error"
+    assert "Tool 'erp_lookup' is blocked" in results[0].content

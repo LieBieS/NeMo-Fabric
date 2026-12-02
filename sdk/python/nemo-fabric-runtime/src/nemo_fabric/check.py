@@ -29,6 +29,8 @@ CheckOutcome = Literal["passed", "failed", "unknown", "unsupported"]
 CheckReason = Literal[
     "server_stopping",
     "capabilities_unverified",
+    "runtime_busy",
+    "cleanup_unconfirmed",
     "runtime_unavailable",
     "service_unavailable",
     "agent_exited",
@@ -255,7 +257,7 @@ class _Report(_StrictModel):
                 and (
                     self.runtime is None
                     or self.runtime.state != "active"
-                    or self.runtime.activity in ("stopped", "stopping", "unknown")
+                    or self.runtime.activity in ("stopped", "stopping")
                 )
             ):
                 raise ValueError("incomplete passing evidence")

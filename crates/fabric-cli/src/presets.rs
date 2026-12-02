@@ -286,7 +286,9 @@ fn config(
             output_schema: "message".to_string(),
             artifacts: None,
             timeout_seconds: None,
+            response_limits: None,
             max_turns: None,
+            keep_state: false,
             extensions: BTreeMap::new(),
         },
         environment: Some(EnvironmentConfig {

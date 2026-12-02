@@ -25,20 +25,25 @@ use crate::agent_execution::{
 };
 use crate::config::{
     AdapterKind, AgentConfig, CapabilityPlan, CapabilityTarget, ControlLocation,
-    EnvironmentOwnership, RunPlan, TelemetryPlan, validate_adapter_config_compatibility,
-    validate_agent_config_extensions, validate_agent_run_request_extensions,
-    validate_agent_run_result_extensions, validate_config, validate_harness_settings,
-    validate_tool_definitions, validate_workflow,
+    EnvironmentOwnership, RunPlan, TelemetryPlan, is_one_folder_name,
+    validate_adapter_config_compatibility, validate_agent_config_extensions,
+    validate_agent_run_request_extensions, validate_agent_run_result_extensions, validate_config,
+    validate_harness_settings, validate_tool_definitions, validate_workflow,
 };
 use crate::environment::resolve_environment_provider;
 use crate::error::{FabricError, Result};
 use crate::resource_snapshot::{LocalHostProcess, RuntimeResourceSnapshot, snapshot_local_host};
+use crate::session::{SESSION_REF_SCHEMA_VERSION, SessionRef, session_error};
 #[cfg(test)]
 use crate::system_stats::ResourceObservation;
 use crate::system_stats::{CgroupStats, InvocationSystemStats, StatsSession, SystemReader};
 
 mod openshell;
+mod response_limits;
+mod results;
 use openshell::OpenShellRuntimeAdapter;
+#[doc(hidden)]
+pub use results::invocation_result;
 
 pub(crate) fn remote_check_agent(
     environment: &EnvironmentHandle,
@@ -47,16 +52,113 @@ pub(crate) fn remote_check_agent(
     openshell::check_agent(environment, runtime_id)
 }
 
+// Internal transport entrypoint for the typed Python SDK status operation.
+#[doc(hidden)]
+pub fn runtime_status_environment(
+    environment: &EnvironmentHandle,
+    agent: &str,
+    runtime_id: &str,
+) -> Result<Value> {
+    if environment.provider != "openshell"
+        || environment.control_location != ControlLocation::InEnvControl
+        || [agent, runtime_id]
+            .iter()
+            .any(|value| value.trim().is_empty() || value.contains('\0'))
+    {
+        return Err(FabricError::InvalidConfig {
+            field: "runtime_status".to_string(),
+            reason: "a valid runtime target and OpenShell environment are required".to_string(),
+        });
+    }
+    let command = crate::task_command::TaskCommand::Status {
+        agent: agent.to_string(),
+        runtime_id: runtime_id.to_string(),
+    };
+    match crate::environment::command_runtime(environment, &command, Some(10))? {
+        crate::task_command::TaskCommandResponse::Returned { value } => Ok(value),
+        crate::task_command::TaskCommandResponse::Rejected { error } => {
+            Err(FabricError::EnvironmentProviderOperation {
+                provider: "openshell".to_string(),
+                operation: "status".to_string(),
+                code: if error.effects == "none" {
+                    error.code
+                } else {
+                    "invalid_response".to_string()
+                },
+                message: "The runtime status request was rejected.".to_string(),
+            })
+        }
+    }
+}
+
+/// Read a saved task-side invocation result through its verified OpenShell environment.
+#[doc(hidden)]
+pub fn invocation_result_environment(
+    environment: &EnvironmentHandle,
+    agent: &str,
+    runtime_id: &str,
+    request_id: &str,
+) -> Result<Value> {
+    if environment.provider != "openshell"
+        || environment.control_location != ControlLocation::InEnvControl
+        || [agent, runtime_id, request_id]
+            .iter()
+            .any(|value| value.trim().is_empty() || value.contains('\0'))
+    {
+        return Err(FabricError::InvalidConfig {
+            field: "invocation_result".into(),
+            reason: "a valid invocation target and verified OpenShell environment are required"
+                .into(),
+        });
+    }
+    let command = crate::task_command::TaskCommand::Result {
+        agent: agent.into(),
+        runtime_id: runtime_id.into(),
+        request_id: request_id.into(),
+    };
+    result_lookup_response(crate::environment::command_runtime(
+        environment,
+        &command,
+        Some(10),
+    )?)
+}
+
+fn result_lookup_response(response: crate::task_command::TaskCommandResponse) -> Result<Value> {
+    match response {
+        crate::task_command::TaskCommandResponse::Returned { value } => Ok(value),
+        crate::task_command::TaskCommandResponse::Rejected { error } => {
+            Err(FabricError::EnvironmentProviderOperation {
+                provider: "openshell".into(),
+                operation: "invocation_result".into(),
+                code: if error.effects == "none"
+                    && error.code.len() <= 64
+                    && error
+                        .code
+                        .bytes()
+                        .next()
+                        .is_some_and(|first| first.is_ascii_lowercase())
+                    && error.code.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                    }) {
+                    error.code
+                } else {
+                    "invalid_response".into()
+                },
+                message: "The result lookup could not be completed; do not replay uncertain work."
+                    .into(),
+            })
+        }
+    }
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 const ADAPTER_PYTHON_ENV: &str = "ADAPTER_PYTHON";
 const VIRTUAL_ENV_ENV: &str = "VIRTUAL_ENV";
 const LOCAL_HOST_START_TIMEOUT: Duration = Duration::from_secs(90);
-// Protocol liveness backstop. Adapters remain responsible for normal request
-// timeouts and should return a normalized response before this bound.
-const LOCAL_HOST_INVOKE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 // Adapters receive a deadline this much earlier than the host timeout so they
 // can interrupt native work and return a normalized result before it fires.
 const LOCAL_HOST_ADAPTER_RESERVE: Duration = Duration::from_secs(10);
+// Default protocol stop budget. A descriptor can allow a longer native shutdown.
 const LOCAL_HOST_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCAL_HOST_EXIT_GRACE: Duration = Duration::from_secs(2);
 const LOCAL_HOST_DIAGNOSTIC_LIMIT: usize = 16 * 1024;
@@ -87,17 +189,28 @@ const DEFAULT_PYTHON: &str = "python.exe";
 static TEST_STOPPED_AGENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static LOCAL_HOSTS: LazyLock<Mutex<BTreeMap<String, Arc<Mutex<LocalAdapterHost>>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+// Host record directories by runtime or service ID, for hosts whose records
+// live under a configured artifact root instead of default local storage.
+static LOCAL_HOST_DIRECTORIES: LazyLock<Mutex<BTreeMap<String, PathBuf>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 // Adapter host processes by runtime id. A host's own mutex stays locked for a
 // whole invocation, so a resource snapshot reads the PID from here instead.
 static LOCAL_HOST_PROCESSES: LazyLock<Mutex<BTreeMap<String, LocalHostProcess>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+#[cfg(windows)]
+static WINDOWS_HOST_CONTROLS: LazyLock<Mutex<BTreeMap<String, Arc<WindowsHostControl>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 static LOCAL_SERVICES: LazyLock<Mutex<BTreeMap<String, Arc<Mutex<LocalServiceRecord>>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 /// A request passed to a NeMo Fabric-managed harness runtime.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunRequest {
-    /// Request id.
+    /// Explicitly accept recovery uncertainty before submitting this new turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge_recovery: bool,
+    /// Nonblank request identifier. `Default` and `text` generate an identifier before dispatch.
+    #[schemars(length(min = 1), regex(pattern = r"^[^\x00]*[^\s\x00][^\x00]*$"))]
     pub request_id: String,
     /// Optional UUID propagation root shared across conversation turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,10 +226,24 @@ pub struct RunRequest {
     pub overrides: Option<Value>,
 }
 
+impl Default for RunRequest {
+    fn default() -> Self {
+        Self {
+            acknowledge_recovery: false,
+            request_id: new_id("request"),
+            relay_session_root: None,
+            input: Value::Null,
+            context: BTreeMap::new(),
+            overrides: None,
+        }
+    }
+}
+
 impl RunRequest {
     /// Build a text request.
     pub fn text(input: impl Into<String>) -> Self {
         Self {
+            acknowledge_recovery: false,
             request_id: new_id("request"),
             relay_session_root: None,
             input: Value::String(input.into()),
@@ -129,6 +256,9 @@ impl RunRequest {
 /// Result from a NeMo Fabric-managed harness invocation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunResult {
+    /// Durable native session selected for this invocation, when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<SessionRef>,
     /// Stable agent name.
     pub agent_name: String,
     /// Stable machine-readable harness identifier used for this run.
@@ -182,6 +312,14 @@ pub struct RunResult {
     /// Adapter-specific metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, Value>,
+}
+
+impl RunResult {
+    /// Enforce the response byte budget after the result has been finalized.
+    /// A breach replaces returned payloads with a bounded limit diagnostic.
+    pub fn enforce_response_limit(&mut self, limits: crate::config::ResponseLimits) -> Result<()> {
+        response_limits::enforce_response(self, limits)
+    }
 }
 
 /// Runtime completion status.
@@ -377,6 +515,12 @@ pub struct EnvironmentHandle {
 /// Active or resumable harness runtime.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeHandle {
+    /// Confirmed durable native session identity, independent of runtime identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<SessionRef>,
+    /// Recovery conditions requiring an explicit caller decision before new work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_warnings: Vec<ErrorInfo>,
     /// Runtime handle id.
     pub runtime_id: String,
     /// NeMo Fabric-owned opaque binding for this runtime handle.
@@ -459,6 +603,9 @@ pub struct InvocationHandle {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeContext {
+    /// Explicit durable session selection, supplied only to opted-in adapters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<SessionRef>,
     /// Runtime handle id.
     pub runtime_id: String,
     /// Invocation handle id.
@@ -473,9 +620,14 @@ pub struct RuntimeContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<RuntimeTelemetryContext>,
     /// Unix time in milliseconds by which the adapter should return its result.
-    /// Present on every invocation, shortly before Fabric's own invocation timeout.
+    /// Present when runtime.timeout_seconds is set, shortly before Fabric's invocation timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_millis: Option<u64>,
+    /// Absolute folder for the adapter's native state, present when
+    /// `runtime.keep_state` is set. Every runtime of the agent gets the same
+    /// folder, and Fabric lets only one running runtime use it at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
 }
 
 /// Runtime telemetry config passed to adapters.
@@ -876,12 +1028,22 @@ struct RelayRuntimeConfig {
 }
 
 struct LocalAdapterHost {
+    stop_timeout: Duration,
+    cleanup_pending: bool,
+    cleanup_scope: LocalCleanupScope,
+    #[cfg(unix)]
+    descendants: Vec<LocalHostProcess>,
+    session_ref: Option<SessionRef>,
+    session_invalidated: bool,
     service_execution: Option<crate::ExecutionEvidence>,
     execution: Option<crate::ExecutionEvidence>,
     adapter_execution: Option<crate::ExecutionEvidence>,
     child: Child,
+    invocation_unavailable: bool,
+    cleanup_discovery_pending: bool,
+    pending_stop: Vec<LocalHostProcess>,
     #[cfg(windows)]
-    job: Option<std::os::windows::io::OwnedHandle>,
+    control: Arc<WindowsHostControl>,
     stdin: ChildStdin,
     responses: Receiver<std::result::Result<String, String>>,
     command: String,
@@ -892,7 +1054,24 @@ struct LocalAdapterHost {
     relay_config: Option<RelayRuntimeConfig>,
     // Adapter startup values stay in memory, never in a serialized handle or plan.
     environment_env: BTreeMap<String, String>,
+    // Each host holds a descriptor, including runtimes sharing a service's lock.
+    _state_lock: Option<File>,
 }
+
+/// Identifies the scope whose native host still needs confirmed cleanup.
+#[derive(Clone, PartialEq, Eq)]
+enum LocalCleanupScope {
+    Service(String),
+    Retained(PathBuf),
+    Ephemeral {
+        base_dir: PathBuf,
+        adapter_id: String,
+        agent_name: String,
+    },
+}
+
+static PENDING_LOCAL_CLEANUP: LazyLock<Mutex<BTreeMap<String, LocalCleanupScope>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 struct LocalServiceRecord {
     software_report: Option<crate::ExecutionEvidence>,
@@ -913,16 +1092,71 @@ enum LocalServiceState {
 }
 
 /// Invoke a NeMo Fabric run plan.
+///
+/// If stopping leaves owned cleanup pending, returns
+/// [`FabricError::RuntimeCleanupPending`] with the original runtime handle and
+/// any completed result. Retry [`stop_runtime`] with that handle and this plan.
 pub fn run_plan(plan: &RunPlan, request: RunRequest) -> Result<RunResult> {
     let runtime = start_runtime(plan)?;
-    let mut result = match invoke_runtime(plan, &runtime, request) {
+    let original_request = request.clone();
+    let invoked = begin_run_result(plan, &runtime, &request)
+        .and_then(|()| invoke_runtime(plan, &runtime, request));
+    let mut result = match invoked {
         Ok(result) => result,
         Err(error) => {
-            let _ = stop_runtime(plan, &runtime);
+            let events = stop_runtime(plan, &runtime).unwrap_or_default();
+            let error = finish_failed_run_result(plan, &runtime, &original_request, events)
+                .err()
+                .unwrap_or(error);
+            if local_runtime_is_retained(&runtime.runtime_id) {
+                return Err(FabricError::RuntimeCleanupPending(Box::new(
+                    crate::RuntimeCleanupPending::new(runtime, None, error),
+                )));
+            }
             return Err(error);
         }
     };
-    match stop_runtime(plan, &runtime) {
+    let stopped = match stop_runtime(plan, &runtime) {
+        Err(error) if local_runtime_is_retained(&runtime.runtime_id) => {
+            if result.status == RunStatus::Succeeded {
+                result.status = RunStatus::Failed;
+                result.error = Some(ErrorInfo {
+                    stage: ErrorStage::Stop,
+                    code: "cleanup_unconfirmed".into(),
+                    message:
+                        "Runtime cleanup is unconfirmed; retry cleanup with the original runtime."
+                            .into(),
+                    retryable: false,
+                    metadata: BTreeMap::new(),
+                });
+            }
+            let error = plan
+                .config
+                .runtime
+                .response_limits
+                .map_or(Ok(()), |limits| result.enforce_response_limit(limits))
+                .and_then(|()| save_run_result(plan, &runtime, &result))
+                .err()
+                .unwrap_or(error);
+            return Err(FabricError::RuntimeCleanupPending(Box::new(
+                crate::RuntimeCleanupPending::new(runtime, Some(result), error),
+            )));
+        }
+        stopped => stopped,
+    };
+    let result = finish_run_result(plan, result, stopped)?;
+    if uses_local_host(plan) && runtime.environment.provider == "local" {
+        save_run_result(plan, &runtime, &result)?;
+    }
+    Ok(result)
+}
+
+fn finish_run_result(
+    plan: &RunPlan,
+    mut result: RunResult,
+    stopped: Result<Vec<FabricEvent>>,
+) -> Result<RunResult> {
+    match stopped {
         Ok(events) => result.events.extend(events),
         Err(error) if result.status == RunStatus::Succeeded => {
             result.status = RunStatus::Failed;
@@ -931,12 +1165,172 @@ pub fn run_plan(plan: &RunPlan, request: RunRequest) -> Result<RunResult> {
                 code: "runtime_stop_failed".to_string(),
                 message: error.to_string(),
                 retryable: false,
-                metadata: BTreeMap::new(),
+                metadata: match &error {
+                    FabricError::AdapterLifecycleOperation { metadata, .. } => metadata.clone(),
+                    _ => BTreeMap::new(),
+                },
             });
         }
         Err(_) => {}
     }
+    if let Some(limits) = plan.config.runtime.response_limits.or_else(|| {
+        (planned_environment_provider(plan) == "openshell").then(crate::ResponseLimits::default)
+    }) {
+        result.enforce_response_limit(limits)?;
+    }
     Ok(result)
+}
+
+/// Keep local one-shot output unavailable until cleanup is finalized.
+#[doc(hidden)]
+pub fn begin_run_result(
+    plan: &RunPlan,
+    runtime: &RuntimeHandle,
+    request: &RunRequest,
+) -> Result<()> {
+    validate_runtime_handle(plan, runtime)?;
+    if request.request_id.trim().is_empty() || request.request_id.contains('\0') {
+        return Err(FabricError::InvalidConfig {
+            field: "request_id".into(),
+            reason: "must not be blank or contain NUL".into(),
+        });
+    }
+    if runtime.environment.provider == "local" {
+        let root = artifact_manifest(plan)?
+            .root
+            .map_or_else(default_artifact_root, Ok)?;
+        results::begin_finalization(
+            &root,
+            &runtime.agent_name,
+            &runtime.runtime_id,
+            &request.request_id,
+        )?;
+    }
+    Ok(())
+}
+
+/// Default result and host storage; Unix users have separate namespaces.
+#[doc(hidden)]
+pub fn default_artifact_root() -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        let home = std::env::home_dir().unwrap_or_default();
+        // SAFETY: geteuid has no preconditions or side effects.
+        default_artifact_root_for_user(&home, unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    Ok(std::env::temp_dir().join("nemo-fabric"))
+}
+
+#[cfg(unix)]
+fn default_storage_unavailable() -> FabricError {
+    FabricError::InvalidConfig {
+        field: "local_storage".into(),
+        reason: "Default local storage requires a private directory owned by the current user."
+            .into(),
+    }
+}
+
+#[cfg(unix)]
+fn default_artifact_root_for_user(home: &Path, uid: u32) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions or side effects.
+    if uid != unsafe { libc::geteuid() } {
+        return Err(default_storage_unavailable());
+    }
+    if let Ok(home) = std::fs::canonicalize(home)
+        && let Ok(metadata) = std::fs::metadata(&home)
+        && metadata.is_dir()
+        && metadata.uid() == uid
+        && metadata.mode() & 0o022 == 0
+        && results::trusted_ancestry(&home, "local-storage").is_ok()
+    {
+        let cache = home.join(".cache");
+        if results::create_artifact_root(&cache).is_ok()
+            && let Ok(cache) = std::fs::canonicalize(&cache)
+            && results::trusted_ancestry(&cache, "local-storage").is_ok()
+        {
+            return Ok(cache.join(format!("nemo-fabric-{uid}")));
+        }
+    }
+    temporary_artifact_root_for_user(&std::env::temp_dir(), uid)
+}
+
+#[cfg(unix)]
+fn temporary_artifact_root_for_user(temporary: &Path, uid: u32) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let temporary = std::fs::canonicalize(temporary).map_err(|_| default_storage_unavailable())?;
+    results::trusted_ancestry(&temporary, "local-storage")
+        .map_err(|_| default_storage_unavailable())?;
+    let root = temporary.join(format!("nemo-fabric-{uid}-private"));
+    // Atomic creation and lstat reject pre-created symlinks, other owners,
+    // and writable directories. Never chmod a path supplied by another user.
+    use std::os::unix::fs::DirBuilderExt;
+    if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&root)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(default_storage_unavailable());
+    }
+    let metadata = std::fs::symlink_metadata(&root).map_err(|_| default_storage_unavailable())?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(default_storage_unavailable());
+    }
+    Ok(root)
+}
+
+/// Persist the final one-shot result after Python lifecycle cleanup.
+#[doc(hidden)]
+pub fn save_run_result(plan: &RunPlan, runtime: &RuntimeHandle, result: &RunResult) -> Result<()> {
+    validate_runtime_handle(plan, runtime)?;
+    let invalid = || {
+        lifecycle_error(
+            AdapterLifecycleOperation::Invoke,
+            &runtime.runtime_id,
+            "invalid_result_target",
+            "The completed result does not match its reservation.",
+            "",
+        )
+    };
+    if runtime.environment.provider != "local"
+        || result.runtime_id != runtime.runtime_id
+        || result.agent_name != runtime.agent_name
+    {
+        return Err(invalid());
+    }
+    let root = artifact_manifest(plan)?
+        .root
+        .map_or_else(default_artifact_root, Ok)?;
+    results::finalize(&root, result)
+}
+
+/// Finalize a dispatched one-shot failure after lifecycle cleanup.
+#[doc(hidden)]
+pub fn finish_failed_run_result(
+    plan: &RunPlan,
+    runtime: &RuntimeHandle,
+    request: &RunRequest,
+    events: Vec<FabricEvent>,
+) -> Result<()> {
+    validate_runtime_handle(plan, runtime)?;
+    if runtime.environment.provider == "local" && uses_local_host(plan) {
+        let root = artifact_manifest(plan)?
+            .root
+            .map_or_else(default_artifact_root, Ok)?;
+        if let Some(mut result) = results::unfinalized_result(
+            &root,
+            &runtime.agent_name,
+            &runtime.runtime_id,
+            &request.request_id,
+        )? {
+            result.events.extend(events);
+            save_run_result(plan, runtime, &result)?;
+        }
+    }
+    Ok(())
 }
 
 /// Prepare an execution environment for a run plan.
@@ -1033,11 +1427,29 @@ pub fn start_runtime_with_service(
             service_id: service.service_id.clone(),
         });
     }
+    retry_pending_service_cleanup(&mut record, AdapterLifecycleOperation::Start)?;
+    // The service host holds the agent's state lock for its connected
+    // runtimes, so only one of them may run at a time.
+    if !record.active_runtime_ids.is_empty()
+        && let Some(path) = agent_state_dir(plan, &record.host.artifacts)?
+    {
+        return Err(FabricError::StateInUse { path });
+    }
     let mut current_env = record.host.environment_env.clone();
     resolve_named_environment(plan, &mut current_env)?;
     validate_named_environment(plan, &record.host.environment_env, &current_env)?;
+    let state_lock = record
+        .host
+        ._state_lock
+        .as_ref()
+        .map(File::try_clone)
+        .transpose()
+        .map_err(|source| FabricError::Write {
+            path: record.host.runtime_dir.clone(),
+            source,
+        })?;
     let environment = prepare_environment(plan)?;
-    let runtime = start_local_runtime(
+    let started = start_local_runtime(
         plan,
         environment,
         Some((
@@ -1048,8 +1460,26 @@ pub fn start_runtime_with_service(
             } else {
                 None
             },
+            state_lock,
         )),
-    )?;
+    );
+    let runtime = match started {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            if let FabricError::RuntimeCleanupPending(context) = &error {
+                record
+                    .active_runtime_ids
+                    .insert(context.runtime().runtime_id.clone());
+            } else if let FabricError::AdapterLifecycleOperation {
+                code, runtime_id, ..
+            } = &error
+                && code == "cleanup_unconfirmed"
+            {
+                record.active_runtime_ids.insert(runtime_id.clone());
+            }
+            return Err(error);
+        }
+    };
     if plan.config.provenance.enabled {
         let host = { local_hosts().get(&runtime.runtime_id).cloned() };
         if let Some(host) = host {
@@ -1076,6 +1506,7 @@ pub fn release_service(plan: &RunPlan, service: &ServiceHandle) -> Result<Vec<Fa
     if service_record.state == LocalServiceState::Released {
         return Ok(vec![service_release_event(service, true)]);
     }
+    retry_pending_service_cleanup(&mut service_record, AdapterLifecycleOperation::Stop)?;
     if !service_record.active_runtime_ids.is_empty() {
         return Err(FabricError::ServiceInUse {
             service_id: service.service_id.clone(),
@@ -1111,6 +1542,8 @@ fn start_service(
     let service_id = new_id("service");
     let runtime_binding = runtime_binding(&service_id, None, plan, &environment)?;
     let runtime = RuntimeHandle {
+        session_ref: None,
+        recovery_warnings: Vec::new(),
         runtime_id: service_id.clone(),
         runtime_binding,
         agent_name: plan.agent_name.clone(),
@@ -1128,7 +1561,7 @@ fn start_service(
     let mut artifacts = artifact_manifest(plan)?;
     let fabric_home = prepare_fabric_home(&artifacts, &runtime, &invocation)?;
     let relay_config = prepare_relay_runtime_config(plan, &runtime, &fabric_home, &mut artifacts)?;
-    let connection_path = local_host_directory(&service_id).join("service-connection.json");
+    let connection_path = local_host_path(&artifacts, &service_id)?.join("service-connection.json");
     let service_context = match reference {
         Some(reference) => AdapterServiceContext::Attach {
             connection_path: connection_path.clone(),
@@ -1148,7 +1581,14 @@ fn start_service(
     )?;
     let environment_env = start.runtime_context.environment.env.clone();
     let request = AdapterLifecycleRequest::new(AdapterLifecycleRequestKind::Start(Box::new(start)));
-    let mut host = spawn_local_host(plan, &runtime, artifacts, relay_config, environment_env)?;
+    let mut host = spawn_local_host(
+        plan,
+        &runtime,
+        artifacts,
+        relay_config,
+        environment_env,
+        None,
+    )?;
     let output = match exchange_lifecycle_message(
         &mut host,
         &service_id,
@@ -1156,23 +1596,21 @@ fn start_service(
         LOCAL_HOST_START_TIMEOUT,
     ) {
         Ok(output) => output,
-        Err(error) => {
-            let _ = terminate_local_host(&mut host);
-            let _ = remove_local_host_files(&host);
-            return Err(error);
+        Err(error) => return Err(retain_failed_start(&runtime, host, error)),
+    };
+    let info: AdapterServiceInfo = match serde_json::from_value(output) {
+        Ok(info) => info,
+        Err(source) => {
+            let cause = lifecycle_error(
+                AdapterLifecycleOperation::Start,
+                &service_id,
+                "invalid_service_info",
+                format!("adapter returned invalid service information: {source}"),
+                local_host_diagnostics(&host),
+            );
+            return Err(retain_failed_start(&runtime, host, cause));
         }
     };
-    let info: AdapterServiceInfo = serde_json::from_value(output).map_err(|source| {
-        let _ = terminate_local_host(&mut host);
-        let _ = remove_local_host_files(&host);
-        lifecycle_error(
-            AdapterLifecycleOperation::Start,
-            &service_id,
-            "invalid_service_info",
-            format!("adapter returned invalid service information: {source}"),
-            local_host_diagnostics(&host),
-        )
-    })?;
     let software_report = if plan.config.provenance.enabled {
         host.adapter_execution
             .as_ref()
@@ -1220,6 +1658,7 @@ fn start_service(
 }
 
 fn validate_start_plan(plan: &RunPlan) -> Result<()> {
+    crate::session::selection(plan)?;
     validate_config(&plan.config)?;
     validate_agent_config(&plan.agent_config)?;
     validate_harness_settings(&plan.config, plan.adapter_descriptor.as_ref())?;
@@ -1259,9 +1698,18 @@ pub fn invoke_runtime(
     validate_runtime_handle(plan, runtime)?;
     if uses_local_host(plan) {
         if runtime.environment.provider == "openshell" {
-            return OpenShellRuntimeAdapter.invoke(plan, runtime, request);
+            let mut result = OpenShellRuntimeAdapter.invoke(plan, runtime, request)?;
+            response_limits::enforce_response(
+                &mut result,
+                plan.config.runtime.response_limits.unwrap_or_default(),
+            )?;
+            return Ok(result);
         }
-        return LocalHostAdapter.invoke(plan, runtime, request);
+        let mut result = LocalHostAdapter.invoke(plan, runtime, request)?;
+        if let Some(limits) = plan.config.runtime.response_limits {
+            response_limits::enforce_response(&mut result, limits)?;
+        }
+        return Ok(result);
     }
     Err(FabricError::UnsupportedRuntimeAdapter {
         harness: harness(plan),
@@ -1334,7 +1782,12 @@ pub fn invoke_openai_stream(
         if runtime.environment.provider == "openshell" {
             return OpenShellRuntimeAdapter.invoke_openai_stream(plan, runtime, request, transport);
         }
-        return LocalHostAdapter.invoke_openai_stream(plan, runtime, request, transport);
+        let mut result =
+            LocalHostAdapter.invoke_openai_stream(plan, runtime, request, transport)?;
+        if let Some(limits) = plan.config.runtime.response_limits {
+            response_limits::enforce_response(&mut result, limits)?;
+        }
+        return Ok(result);
     }
     Err(FabricError::UnsupportedRuntimeAdapter {
         harness: harness(plan),
@@ -1388,12 +1841,17 @@ pub fn stop_runtime(plan: &RunPlan, runtime: &RuntimeHandle) -> Result<Vec<Fabri
     validate_runtime_handle(plan, runtime)?;
     crate::check::invalidate_runtime(runtime);
     if uses_local_host(plan) {
-        let events = if runtime.environment.provider == "openshell" {
-            OpenShellRuntimeAdapter.stop(runtime)?
+        let stopped = if runtime.environment.provider == "openshell" {
+            OpenShellRuntimeAdapter.stop(runtime)
         } else {
-            LocalHostAdapter.stop(runtime)?
+            LocalHostAdapter.stop(runtime)
         };
-        if let Some(service_id) = runtime.service_id.as_ref()
+        // An error alone does not prove that native writers have stopped.
+        let cleaned = stopped.is_ok()
+            || (runtime.environment.provider == "local"
+                && !local_runtime_is_retained(&runtime.runtime_id));
+        if cleaned
+            && let Some(service_id) = runtime.service_id.as_ref()
             && let Some(record) = local_services().get(service_id).cloned()
         {
             record
@@ -1402,7 +1860,7 @@ pub fn stop_runtime(plan: &RunPlan, runtime: &RuntimeHandle) -> Result<Vec<Fabri
                 .active_runtime_ids
                 .remove(&runtime.runtime_id);
         }
-        return Ok(events);
+        return stopped;
     }
     Err(FabricError::UnsupportedRuntimeAdapter {
         harness: runtime.harness.clone(),
@@ -1678,6 +2136,10 @@ fn service_binding(
     info: &AdapterServiceInfo,
 ) -> Result<String> {
     let mut binding_plan = plan.clone();
+    // Bind relative plans to the directory used when the service was prepared.
+    binding_plan.base_dir = absolute_path(binding_plan.base_dir)?;
+    // Conversation selection belongs to the connected runtime.
+    binding_plan.session_ref = None;
     binding_plan.config.provenance = Default::default();
     stable_hash(
         "fabric-service-binding",
@@ -1824,72 +2286,419 @@ impl RuntimeAdapter for LocalHostAdapter {
     }
 
     fn stop(&self, runtime: &RuntimeHandle) -> Result<Vec<FabricEvent>> {
-        local_host_processes().remove(&runtime.runtime_id);
-        let Some(host) = local_hosts().remove(&runtime.runtime_id) else {
-            return Ok(vec![local_host_stop_event(runtime, true, false)]);
+        let Some(host) = local_hosts().get(&runtime.runtime_id).cloned() else {
+            #[cfg(not(windows))]
+            let process = local_host_processes().get(&runtime.runtime_id).cloned();
+            #[cfg(not(windows))]
+            if process
+                .as_ref()
+                .is_some_and(|process| !owned_process_has_exited(process))
+            {
+                return Err(cleanup_unconfirmed(runtime));
+            }
+            let pending = STOPPING_PROCESSES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&runtime.runtime_id)
+                .cloned()
+                .unwrap_or_default();
+            confirm_stopped_descendants(runtime, &pending)?;
+            local_host_processes().remove(&runtime.runtime_id);
+            #[cfg(unix)]
+            frozen_process_trees().remove(&runtime.runtime_id);
+            #[cfg(windows)]
+            windows_host_controls().remove(&runtime.runtime_id);
+            STOPPING_PROCESSES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&runtime.runtime_id);
+            return Ok(vec![local_host_stop_event(
+                runtime,
+                true,
+                false,
+                INTERRUPTED_RUNTIMES
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&runtime.runtime_id),
+            )]);
         };
-        let mut host = host.lock().unwrap_or_else(|error| error.into_inner());
+        let deadline = Instant::now() + LOCAL_HOST_STOP_TIMEOUT;
+        let mut interrupted = None;
+        let mut guard = loop {
+            match host.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if interrupted.is_none() {
+                        interrupted = Some(interrupt_local_host(runtime)?);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(cleanup_unconfirmed(runtime));
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        guard.cleanup_pending = true;
+        PENDING_LOCAL_CLEANUP
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(runtime.runtime_id.clone(), guard.cleanup_scope.clone());
+        if guard.cleanup_discovery_pending {
+            interrupted = Some(interrupt_local_host(runtime)?);
+        }
+        #[cfg(unix)]
+        if frozen_tree_is_pending(&runtime.runtime_id) {
+            interrupted = Some(interrupt_local_host(runtime)?);
+        }
+        if let Some(processes) = interrupted {
+            guard.pending_stop.extend(processes);
+        }
+        if let Some(processes) = STOPPING_PROCESSES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&runtime.runtime_id)
+        {
+            guard.pending_stop.extend(processes.clone());
+        }
+        #[cfg(unix)]
+        if guard
+            .child
+            .try_wait()
+            .map_err(|_| cleanup_unconfirmed(runtime))?
+            .is_none()
+        {
+            let pid = guard.child.id();
+            guard.pending_stop.extend(
+                host_descendants(pid)
+                    .map_err(|_| cleanup_unconfirmed(runtime))?
+                    .into_iter()
+                    .map(|pid| LocalHostProcess::new(pid as u32, SystemTime::now())),
+            );
+        }
         let request =
             AdapterLifecycleRequest::new(AdapterLifecycleRequestKind::Stop(AdapterLifecycleStop {
                 runtime_id: runtime.runtime_id.clone(),
             }));
-        let result = exchange_lifecycle_message(
-            &mut host,
-            &runtime.runtime_id,
-            &request,
-            LOCAL_HOST_STOP_TIMEOUT,
-        );
-        let termination = terminate_local_host(&mut host);
-        let diagnostics = local_host_diagnostics(&host);
-        let removal = remove_local_host_files(&host);
-        let host_crashed = matches!(
-            &result,
-            Err(FabricError::AdapterLifecycleOperation { code, .. })
-                if code == "host_crashed"
-        );
-        if !host_crashed {
+        let stop_timeout = guard.stop_timeout;
+        let result =
+            exchange_lifecycle_message(&mut guard, &runtime.runtime_id, &request, stop_timeout);
+        terminate_local_host(&mut guard).map_err(|_| cleanup_unconfirmed(runtime))?;
+        confirm_stopped_descendants(runtime, &guard.pending_stop)?;
+        remove_local_host_files(&guard).map_err(|_| cleanup_unconfirmed(runtime))?;
+        local_hosts().remove(&runtime.runtime_id);
+        local_host_processes().remove(&runtime.runtime_id);
+        #[cfg(unix)]
+        frozen_process_trees().remove(&runtime.runtime_id);
+        #[cfg(windows)]
+        windows_host_controls().remove(&runtime.runtime_id);
+        STOPPING_PROCESSES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&runtime.runtime_id);
+        PENDING_LOCAL_CLEANUP
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&runtime.runtime_id);
+        let was_interrupted = INTERRUPTED_RUNTIMES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&runtime.runtime_id);
+        let host_crashed = !was_interrupted
+            && matches!(
+                &result,
+                Err(FabricError::AdapterLifecycleOperation { code, .. }) if code == "host_crashed"
+            );
+        if !host_crashed && !was_interrupted {
             result?;
         }
-        termination.map_err(|source| {
-            lifecycle_error(
-                AdapterLifecycleOperation::Stop,
-                &runtime.runtime_id,
-                "host_termination_failed",
-                format!("persistent local adapter host could not be terminated: {source}"),
-                diagnostics,
-            )
-        })?;
-        removal.map_err(|source| {
-            lifecycle_error(
-                AdapterLifecycleOperation::Stop,
-                &runtime.runtime_id,
-                "host_cleanup_failed",
-                format!("persistent local adapter host files could not be removed: {source}"),
-                "",
-            )
-        })?;
-
         #[cfg(test)]
         TEST_STOPPED_AGENTS
             .lock()
             .expect("stop tracker")
             .push(runtime.agent_name.clone());
-        Ok(vec![local_host_stop_event(runtime, false, host_crashed)])
+        Ok(vec![local_host_stop_event(
+            runtime,
+            false,
+            host_crashed,
+            was_interrupted,
+        )])
+    }
+}
+
+fn local_runtime_is_retained(runtime_id: &str) -> bool {
+    let retained =
+        local_hosts().contains_key(runtime_id) || local_host_processes().contains_key(runtime_id);
+    #[cfg(windows)]
+    let retained = retained || windows_host_controls().contains_key(runtime_id);
+    retained
+}
+
+fn cleanup_unconfirmed(runtime: &RuntimeHandle) -> FabricError {
+    lifecycle_error(
+        AdapterLifecycleOperation::Stop,
+        &runtime.runtime_id,
+        "cleanup_unconfirmed",
+        "Owned process cleanup is unconfirmed; retry stop before replacement.",
+        "",
+    )
+}
+
+fn owned_process_has_exited(process: &LocalHostProcess) -> bool {
+    if process.has_exited() == Some(true) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(process.pid()) else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        // SAFETY: signal zero only probes existence. An unidentified process is
+        // never signalled; ESRCH can still prove that its PID is now absent.
+        (unsafe { libc::kill(pid, 0) } != 0)
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+#[cfg(unix)]
+fn signal_owned_process(process: &LocalHostProcess) -> std::io::Result<()> {
+    if owned_process_has_exited(process) {
+        return Ok(());
+    }
+    if !process.is_current() {
+        return Err(std::io::Error::other("process ownership is unconfirmed"));
+    }
+    // SAFETY: the process identity was checked immediately before signalling.
+    if unsafe { libc::kill(process.pid() as libc::pid_t, libc::SIGKILL) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn freeze_owned_process(process: &LocalHostProcess, deadline: Instant) -> std::io::Result<()> {
+    if owned_process_has_exited(process) {
+        return Ok(());
+    }
+    if !process.is_current() {
+        return Err(std::io::Error::other("process ownership is unconfirmed"));
+    }
+    // SAFETY: the process identity was checked immediately before signalling.
+    if unsafe { libc::kill(process.pid() as libc::pid_t, libc::SIGSTOP) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    loop {
+        if process.is_stopped() == Some(true) || owned_process_has_exited(process) {
+            return Ok(());
+        }
+        if !process.is_current() || Instant::now() >= deadline {
+            return Err(std::io::Error::other("process suspension is unconfirmed"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+struct FrozenProcessTree {
+    pending: Vec<LocalHostProcess>,
+    processes: Vec<LocalHostProcess>,
+    lost_parent: bool,
+}
+
+#[cfg(unix)]
+static FROZEN_PROCESS_TREES: LazyLock<Mutex<BTreeMap<String, Arc<Mutex<FrozenProcessTree>>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[cfg(unix)]
+fn frozen_process_trees()
+-> std::sync::MutexGuard<'static, BTreeMap<String, Arc<Mutex<FrozenProcessTree>>>> {
+    FROZEN_PROCESS_TREES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(unix)]
+fn frozen_tree_is_pending(runtime_id: &str) -> bool {
+    let tree = frozen_process_trees().get(runtime_id).cloned();
+    tree.is_some_and(|tree| {
+        let tree = tree.lock().unwrap_or_else(|error| error.into_inner());
+        tree.lost_parent || !tree.pending.is_empty()
+    })
+}
+
+#[cfg(unix)]
+fn frozen_tree_error(runtime: &RuntimeHandle, tree: &FrozenProcessTree) -> FabricError {
+    if tree.lost_parent {
+        // Missing descendants still prevent confirmation, but known frozen work
+        // must not be left suspended. Keep every identity for later inspection.
+        for process in tree.processes.iter().rev() {
+            let _ = signal_owned_process(process);
+        }
+    }
+    cleanup_unconfirmed(runtime)
+}
+
+#[cfg(unix)]
+fn collect_frozen_host_with(
+    runtime: &RuntimeHandle,
+    process: &LocalHostProcess,
+    mut children: impl FnMut(libc::pid_t) -> std::io::Result<Vec<libc::pid_t>>,
+) -> Result<Vec<LocalHostProcess>> {
+    let tree = frozen_process_trees()
+        .entry(runtime.runtime_id.clone())
+        .or_insert_with(|| {
+            Arc::new(Mutex::new(FrozenProcessTree {
+                pending: vec![process.clone()],
+                processes: vec![process.clone()],
+                lost_parent: false,
+            }))
+        })
+        .clone();
+    let mut tree = tree.lock().unwrap_or_else(|error| error.into_inner());
+    if tree.lost_parent {
+        return Err(frozen_tree_error(runtime, &tree));
+    }
+    let deadline = Instant::now() + LOCAL_HOST_STOP_TIMEOUT;
+    while let Some(parent) = tree.pending.last().cloned() {
+        if freeze_owned_process(&parent, deadline).is_err() {
+            tree.lost_parent |= owned_process_has_exited(&parent);
+            return Err(frozen_tree_error(runtime, &tree));
+        }
+        if owned_process_has_exited(&parent) {
+            tree.lost_parent = true;
+            return Err(frozen_tree_error(runtime, &tree));
+        }
+        let listed =
+            children(parent.pid() as libc::pid_t).map_err(|_| cleanup_unconfirmed(runtime))?;
+        // An exited parent can have already lost its children to reparenting.
+        // Keep that missing evidence across retries rather than guessing empty.
+        if owned_process_has_exited(&parent) {
+            tree.lost_parent = true;
+            return Err(frozen_tree_error(runtime, &tree));
+        }
+        let listed: Vec<_> = listed
+            .into_iter()
+            .map(|pid| LocalHostProcess::new(pid as u32, SystemTime::now()))
+            .collect();
+        tree.pending.pop();
+        tree.processes.extend(listed.clone());
+        tree.pending.extend(listed);
+    }
+    Ok(tree.processes.clone())
+}
+
+fn interrupt_local_host(runtime: &RuntimeHandle) -> Result<Vec<LocalHostProcess>> {
+    #[cfg(unix)]
+    {
+        let process = local_host_processes()
+            .get(&runtime.runtime_id)
+            .cloned()
+            .ok_or_else(|| cleanup_unconfirmed(runtime))?;
+        let descendants = collect_frozen_host_with(runtime, &process, child_pids)?;
+        STOPPING_PROCESSES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(runtime.runtime_id.clone(), descendants.clone());
+        if !owned_process_has_exited(&process) {
+            INTERRUPTED_RUNTIMES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(runtime.runtime_id.clone());
+        }
+        for child in descendants.iter().rev() {
+            signal_owned_process(child).map_err(|_| cleanup_unconfirmed(runtime))?;
+        }
+        signal_owned_process(&process).map_err(|_| cleanup_unconfirmed(runtime))?;
+        Ok(descendants)
+    }
+    #[cfg(windows)]
+    {
+        let control = windows_host_controls()
+            .get(&runtime.runtime_id)
+            .cloned()
+            .ok_or_else(|| cleanup_unconfirmed(runtime))?;
+        if control.has_exited() == Some(false) {
+            INTERRUPTED_RUNTIMES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(runtime.runtime_id.clone());
+        }
+        control
+            .interrupt()
+            .map_err(|_| cleanup_unconfirmed(runtime))?;
+        Ok(Vec::new())
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(cleanup_unconfirmed(runtime))
+}
+
+fn confirm_stopped_descendants(
+    runtime: &RuntimeHandle,
+    processes: &[LocalHostProcess],
+) -> Result<()> {
+    #[cfg(unix)]
+    if frozen_tree_is_pending(&runtime.runtime_id) {
+        return Err(cleanup_unconfirmed(runtime));
+    }
+    #[cfg(windows)]
+    let control = windows_host_controls().get(&runtime.runtime_id).cloned();
+    let deadline = Instant::now() + LOCAL_HOST_EXIT_GRACE;
+    loop {
+        let exited = processes.iter().all(owned_process_has_exited);
+        #[cfg(windows)]
+        let exited = exited
+            && control
+                .as_ref()
+                .is_none_or(|control| control.cleanup_confirmed() == Some(true));
+        if exited {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        for process in processes {
+            signal_owned_process(process).map_err(|_| cleanup_unconfirmed(runtime))?;
+        }
+        #[cfg(windows)]
+        if let Some(control) = &control
+            && control.job.is_some()
+        {
+            control
+                .interrupt()
+                .map_err(|_| cleanup_unconfirmed(runtime))?;
+        }
+        if Instant::now() >= deadline {
+            return Err(cleanup_unconfirmed(runtime));
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
 fn start_local_runtime(
     plan: &RunPlan,
     environment: EnvironmentHandle,
-    service: Option<(String, PathBuf, Option<crate::ExecutionEvidence>)>,
+    service: Option<(
+        String,
+        PathBuf,
+        Option<crate::ExecutionEvidence>,
+        Option<File>,
+    )>,
 ) -> Result<RuntimeHandle> {
     validate_local_host(plan, &environment)?;
     let service_id = service
         .as_ref()
-        .map(|(service_id, _, _)| service_id.clone());
+        .map(|(service_id, _, _, _)| service_id.clone());
     let runtime_id = new_id("runtime");
     let runtime_binding = runtime_binding(&runtime_id, service_id.as_ref(), plan, &environment)?;
-    let runtime = RuntimeHandle {
+    let mut runtime = RuntimeHandle {
+        session_ref: None,
+        recovery_warnings: Vec::new(),
         runtime_id,
         runtime_binding,
         agent_name: plan.agent_name.clone(),
@@ -1907,15 +2716,20 @@ fn start_local_runtime(
     let mut artifacts = artifact_manifest(plan)?;
     let fabric_home = prepare_fabric_home(&artifacts, &runtime, &start_invocation)?;
     let relay_config = prepare_relay_runtime_config(plan, &runtime, &fabric_home, &mut artifacts)?;
-    let service_execution = service.as_ref().and_then(|(_, _, report)| report.clone());
-    let service_context =
-        service.map(
-            |(service_id, connection_path, execution)| AdapterServiceContext::Connect {
+    let service_execution = service
+        .as_ref()
+        .and_then(|(_, _, report, _)| report.clone());
+    let (service_context, state_lock) = match service {
+        Some((service_id, connection_path, execution, state_lock)) => (
+            Some(AdapterServiceContext::Connect {
                 execution,
                 service_id,
                 connection_path,
-            },
-        );
+            }),
+            state_lock,
+        ),
+        None => (None, None),
+    };
     let start = adapter_lifecycle_start(
         plan,
         &runtime,
@@ -1940,8 +2754,14 @@ fn start_local_runtime(
         })
         .unwrap_or_default();
     crate::check::register(&runtime, levels);
-    let mut host = match spawn_local_host(plan, &runtime, artifacts, relay_config, environment_env)
-    {
+    let mut host = match spawn_local_host(
+        plan,
+        &runtime,
+        artifacts,
+        relay_config,
+        environment_env,
+        state_lock,
+    ) {
         Ok(host) => host,
         Err(error) => {
             crate::check::invalidate_runtime(&runtime);
@@ -1949,23 +2769,206 @@ fn start_local_runtime(
         }
     };
     host.service_execution = service_execution;
-    if let Err(error) = exchange_lifecycle_message(
+    let started = exchange_lifecycle_message(
         &mut host,
         &runtime.runtime_id,
         &request,
         LOCAL_HOST_START_TIMEOUT,
-    ) {
+    )
+    .and_then(|output| confirm_native_session(plan, &mut runtime, &mut host, output));
+    if let Err(error) = started {
         crate::check::invalidate_runtime(&runtime);
-        let _ = terminate_local_host(&mut host);
-        let _ = remove_local_host_files(&host);
-        return Err(error);
+        return Err(retain_failed_start(&runtime, host, error));
     }
+    #[cfg(windows)]
+    windows_host_controls().insert(runtime.runtime_id.clone(), host.control.clone());
     local_host_processes().insert(
         runtime.runtime_id.clone(),
         LocalHostProcess::new(host.child.id(), started_at),
     );
     local_hosts().insert(runtime.runtime_id.clone(), Arc::new(Mutex::new(host)));
     Ok(runtime)
+}
+
+/// Group cleanup retries by service or physical retained home, preserving renamed sessions.
+fn cleanup_scope(
+    plan: &RunPlan,
+    state_dir: Option<&Path>,
+    service_id: Option<&str>,
+) -> LocalCleanupScope {
+    if let Some(service_id) = service_id {
+        return LocalCleanupScope::Service(service_id.to_string());
+    }
+    if let Some(path) = state_dir {
+        let resolved = path
+            .canonicalize()
+            .ok()
+            .or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
+            .unwrap_or_else(|| path.to_path_buf());
+        return LocalCleanupScope::Retained(resolved);
+    }
+    LocalCleanupScope::Ephemeral {
+        base_dir: plan.base_dir.clone(),
+        adapter_id: adapter_id(plan).unwrap_or_else(|| harness(plan)),
+        agent_name: plan.agent_name.clone(),
+    }
+}
+
+/// Retry only recorded cleanup failures in this scope, retaining guards on any failure.
+fn retry_pending_local_cleanup(
+    scope: &LocalCleanupScope,
+    operation: AdapterLifecycleOperation,
+) -> Result<()> {
+    let pending: Vec<String> = PENDING_LOCAL_CLEANUP
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .filter(|(_, owned)| *owned == scope)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for runtime_id in pending {
+        let host = { local_hosts().get(&runtime_id).cloned() };
+        if let Some(host) = host {
+            let mut host = host.lock().unwrap_or_else(|error| error.into_inner());
+            let unconfirmed = |_: std::io::Error| {
+                lifecycle_error(
+                    operation,
+                    &runtime_id,
+                    "cleanup_unconfirmed",
+                    "Runtime cleanup could not be confirmed",
+                    "",
+                )
+            };
+            terminate_local_host(&mut host).map_err(unconfirmed)?;
+            #[cfg(unix)]
+            let discovery_pending = frozen_tree_is_pending(&runtime_id);
+            #[cfg(not(unix))]
+            let discovery_pending = false;
+            #[cfg(windows)]
+            let job_pending = host.control.cleanup_confirmed() != Some(true);
+            #[cfg(not(windows))]
+            let job_pending = false;
+            if discovery_pending
+                || job_pending
+                || host
+                    .pending_stop
+                    .iter()
+                    .any(|process| !owned_process_has_exited(process))
+            {
+                return Err(unconfirmed(std::io::Error::other(
+                    "owned cleanup remains unconfirmed",
+                )));
+            }
+            // Termination and every retained ownership check succeeded. A stale
+            // pre-termination flag adds no further evidence of live owned work.
+            host.cleanup_discovery_pending = false;
+            remove_local_host_files(&host).map_err(unconfirmed)?;
+            host._state_lock.take();
+            local_hosts().remove(&runtime_id);
+            local_host_processes().remove(&runtime_id);
+            #[cfg(unix)]
+            frozen_process_trees().remove(&runtime_id);
+            #[cfg(windows)]
+            windows_host_controls().remove(&runtime_id);
+            STOPPING_PROCESSES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&runtime_id);
+            INTERRUPTED_RUNTIMES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&runtime_id);
+        }
+        PENDING_LOCAL_CLEANUP
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&runtime_id);
+    }
+    Ok(())
+}
+
+/// Keep failed connections reserved until their native host cleanup succeeds.
+fn retry_pending_service_cleanup(
+    record: &mut LocalServiceRecord,
+    operation: AdapterLifecycleOperation,
+) -> Result<()> {
+    let cleanup = retry_pending_local_cleanup(
+        &LocalCleanupScope::Service(record.handle.service_id.clone()),
+        operation,
+    );
+    let hosts = local_hosts();
+    record
+        .active_runtime_ids
+        .retain(|runtime_id| hosts.contains_key(runtime_id));
+    cleanup
+}
+
+fn confirm_native_session(
+    plan: &RunPlan,
+    runtime: &mut RuntimeHandle,
+    host: &mut LocalAdapterHost,
+    output: Value,
+) -> Result<()> {
+    let selected = crate::session::selection(plan)?;
+    if !crate::session::durable(plan) {
+        return Ok(());
+    }
+    let id = output
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty());
+    let Some(id) = id else {
+        return if selected.is_some() {
+            Err(session_error(
+                "session_resume_unconfirmed",
+                "adapter did not confirm the durable session identity",
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    let reference = SessionRef {
+        schema_version: SESSION_REF_SCHEMA_VERSION.to_string(),
+        adapter_id: adapter_id(plan).unwrap_or_else(|| harness(plan)),
+        session_id: id.to_string(),
+    };
+    if let Some(session_ref) = &selected {
+        if session_ref != &reference {
+            return Err(session_error(
+                "session_identity_changed",
+                "adapter confirmed another native session",
+            ));
+        }
+    } else {
+        let root = host.artifacts.root.as_ref().ok_or_else(|| {
+            session_error(
+                "session_storage_required",
+                "durable sessions require retained storage",
+            )
+        })?;
+        let home = agent_state_dir(plan, &host.artifacts)?.ok_or_else(|| {
+            session_error(
+                "session_storage_required",
+                "durable session storage was not supplied",
+            )
+        })?;
+        crate::session::register_storage(root, &reference, &home)?;
+    }
+    runtime.recovery_warnings = output
+        .get("recovery_warnings")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| {
+            session_error(
+                "session_resume_unconfirmed",
+                "adapter returned invalid recovery warnings",
+            )
+        })?
+        .unwrap_or_default();
+    host.session_ref = Some(reference.clone());
+    runtime.session_ref = Some(reference);
+    Ok(())
 }
 
 fn validate_local_host(plan: &RunPlan, environment: &EnvironmentHandle) -> Result<()> {
@@ -2013,19 +3016,21 @@ fn run_local_host_openai_stream_adapter(
     )
 }
 
-fn local_host_invoke_timeout(plan: &RunPlan) -> Result<Duration> {
+fn local_host_invoke_timeout(plan: &RunPlan) -> Result<Option<Duration>> {
     match plan.config.runtime.timeout_seconds {
         Some(seconds) if seconds <= 0.0 => Err(FabricError::InvalidConfig {
             field: "runtime.timeout_seconds".to_string(),
             reason: "must be a finite number greater than zero".to_string(),
         }),
         Some(seconds) => {
-            Duration::try_from_secs_f64(seconds).map_err(|_| FabricError::InvalidConfig {
-                field: "runtime.timeout_seconds".to_string(),
-                reason: "must be a finite number greater than zero".to_string(),
-            })
+            Duration::try_from_secs_f64(seconds)
+                .map(Some)
+                .map_err(|_| FabricError::InvalidConfig {
+                    field: "runtime.timeout_seconds".to_string(),
+                    reason: "must be a finite number greater than zero".to_string(),
+                })
         }
-        None => Ok(LOCAL_HOST_INVOKE_TIMEOUT),
+        None => Ok(None),
     }
 }
 
@@ -2033,7 +3038,7 @@ fn run_local_host_adapter_with_timeout(
     plan: &RunPlan,
     runtime: &RuntimeHandle,
     request: RunRequest,
-    invoke_timeout: Duration,
+    invoke_timeout: impl Into<Option<Duration>>,
 ) -> Result<RunResult> {
     run_local_host_invocation_with_timeout(
         plan,
@@ -2061,19 +3066,129 @@ impl LocalHostInvocation {
 fn run_local_host_invocation_with_timeout(
     plan: &RunPlan,
     runtime: &RuntimeHandle,
-    mut request: RunRequest,
+    request: RunRequest,
     invocation_kind: LocalHostInvocation,
-    invoke_timeout: Duration,
+    invoke_timeout: impl Into<Option<Duration>>,
 ) -> Result<RunResult> {
-    let operation = invocation_kind.operation();
-    if request.request_id.is_empty() {
-        request.request_id = new_id("request");
+    let invoke_timeout = invoke_timeout.into();
+    if request.request_id.trim().is_empty() || request.request_id.contains('\0') {
+        return Err(FabricError::InvalidConfig {
+            field: "request_id".into(),
+            reason: "must not be blank or contain NUL".into(),
+        });
     }
+    let projected = project_agent_run_request(&request)?;
+    validate_agent_run_request_extensions(&projected, plan.adapter_descriptor.as_ref())?;
     let invocation = InvocationHandle {
         invocation_id: new_id("invocation"),
         request_id: request.request_id.clone(),
         runtime_id: runtime.runtime_id.clone(),
     };
+    let root = artifact_manifest(plan)?
+        .root
+        .map_or_else(default_artifact_root, Ok)?;
+    let max_result_bytes = plan
+        .config
+        .runtime
+        .response_limits
+        .map(|limits| limits.max_response_bytes);
+    let mut reservation = match results::reserve(
+        &root,
+        runtime,
+        &request,
+        &invocation,
+        matches!(&invocation_kind, LocalHostInvocation::OpenAiStream(_)),
+        max_result_bytes,
+    )? {
+        results::RequestReservation::Cached(result) => return Ok(*result),
+        results::RequestReservation::Pending(pending) => pending,
+    };
+    let outcome = execute_local_host_invocation(
+        plan,
+        runtime,
+        request,
+        invocation_kind,
+        invoke_timeout,
+        invocation.clone(),
+        &mut reservation,
+    )
+    .and_then(|mut result| {
+        if let Some(limits) = plan.config.runtime.response_limits {
+            response_limits::enforce_response(&mut result, limits)?;
+        }
+        results::save(&root, &result, max_result_bytes)?;
+        Ok(result)
+    });
+    if let Err(error) = &outcome
+        && reservation.dispatched()
+    {
+        let code = match error {
+            FabricError::AdapterLifecycleOperation { code, .. }
+                if matches!(
+                    code.as_str(),
+                    "host_crashed"
+                        | "host_timeout"
+                        | "timeout"
+                        | "interrupted"
+                        | "invalid_agent_run_result"
+                ) =>
+            {
+                code.as_str()
+            }
+            _ => "invocation_failed",
+        };
+        let mut metadata = match error {
+            FabricError::AdapterLifecycleOperation { metadata, .. } => metadata.clone(),
+            _ => BTreeMap::new(),
+        };
+        metadata.insert("effects".into(), Value::String("unknown".into()));
+        let result = RunResult {
+            session_ref: None,
+            agent_name: plan.agent_name.clone(),
+            harness: harness(plan),
+            adapter_kind: adapter_kind(plan),
+            adapter_id: adapter_id(plan),
+            runtime_id: runtime.runtime_id.clone(),
+            invocation_id: invocation.invocation_id,
+            request_id: invocation.request_id,
+            status: if code == "interrupted" { RunStatus::Cancelled } else { RunStatus::Failed },
+            output: Value::Null,
+            error: Some(ErrorInfo {
+                stage: ErrorStage::Invoke,
+                code: code.into(),
+                message: "The dispatched invocation ended without a valid result; effects may be unknown. Do not replay the work.".into(),
+                retryable: false,
+                metadata,
+            }),
+            usage: None,
+            execution: None,
+            resource_snapshot: None,
+            system_stats: None,
+            artifacts: ArtifactManifest { root: Some(root.clone()), ..ArtifactManifest::default() },
+            telemetry: vec![],
+            events: vec![event_with_metadata(
+                "invocation_end",
+                "The dispatched invocation ended without a valid result.",
+                BTreeMap::from([("code".into(), Value::String(code.into()))]),
+            )],
+            metadata: BTreeMap::new(),
+        };
+        // Retain the dispatched reservation even if this write fails.
+        results::save(&root, &result, max_result_bytes)?;
+    }
+    outcome
+}
+
+fn execute_local_host_invocation(
+    plan: &RunPlan,
+    runtime: &RuntimeHandle,
+    request: RunRequest,
+    invocation_kind: LocalHostInvocation,
+    invoke_timeout: Option<Duration>,
+    invocation: InvocationHandle,
+    reservation: &mut results::PendingReservation,
+) -> Result<RunResult> {
+    let operation = invocation_kind.operation();
     let host = local_hosts()
         .get(&runtime.runtime_id)
         .cloned()
@@ -2089,6 +3204,36 @@ fn run_local_host_invocation_with_timeout(
 
     let exchange_result = {
         let mut host_guard = host.lock().unwrap_or_else(|error| error.into_inner());
+        if host_guard.session_invalidated {
+            return Err(session_error(
+                "session_identity_changed",
+                "native session identity is no longer confirmed",
+            ));
+        }
+        if host_guard.invocation_unavailable {
+            return Err(lifecycle_error(
+                operation,
+                &runtime.runtime_id,
+                "host_unavailable",
+                "The retained host is available only for cleanup.",
+                "",
+            ));
+        }
+        if host_guard.cleanup_pending {
+            return Err(lifecycle_error(
+                operation,
+                &runtime.runtime_id,
+                "cleanup_unconfirmed",
+                "runtime cleanup is not confirmed; retry stop before restarting",
+                "",
+            ));
+        }
+        if host_guard.session_ref != runtime.session_ref {
+            return Err(session_error(
+                "session_identity_changed",
+                "runtime handle does not match its bound native session",
+            ));
+        }
         let artifacts = host_guard.artifacts.clone();
         let relay_config = host_guard.relay_config.clone();
         let fabric_home = prepare_fabric_home(&artifacts, runtime, &invocation)?;
@@ -2106,7 +3251,7 @@ fn run_local_host_invocation_with_timeout(
             &adapter_invocation.runtime_context.environment.env,
         )?;
         adapter_invocation.runtime_context.deadline_millis =
-            adapter_deadline_millis(invoke_timeout);
+            invoke_timeout.and_then(adapter_deadline_millis);
         let (lifecycle_request, adapter_payload) = match invocation_kind {
             LocalHostInvocation::Invoke => {
                 let mut persisted = adapter_invocation.clone();
@@ -2159,11 +3304,12 @@ fn run_local_host_invocation_with_timeout(
         if let Some(sampling) = &sampling {
             sampling.start(invocation_started);
         }
-        let exchange = exchange_lifecycle_message(
+        let exchange = exchange_lifecycle_message_with_dispatch(
             &mut host_guard,
             &runtime.runtime_id,
             &lifecycle_request,
             invoke_timeout,
+            || reservation.mark_dispatched(),
         );
         // Close the memory-only sampling window before reading the clock. No
         // OS collection or sample-file I/O runs under this registration lock.
@@ -2223,6 +3369,18 @@ fn run_local_host_invocation_with_timeout(
             .map(|stats| crate::system_stats::persist_summary(stats, &invocation, &fabric_home));
         match exchange {
             Ok(output) => {
+                // Confirm identity before releasing the host mutex: a queued
+                // invocation must not enter a session that just changed.
+                if let Some(reference) = host_guard.session_ref.as_ref()
+                    && output.get("session_id").and_then(Value::as_str)
+                        != Some(reference.session_id.as_str())
+                {
+                    host_guard.session_invalidated = true;
+                    return Err(session_error(
+                        "session_identity_changed",
+                        "adapter result did not confirm the bound native session",
+                    ));
+                }
                 let stderr = take_local_host_stderr(&mut host_guard);
                 Ok((
                     output,
@@ -2256,6 +3414,22 @@ fn run_local_host_invocation_with_timeout(
                 ))
             }
             Err(error) => {
+                let error = if matches!(&error, FabricError::AdapterLifecycleOperation {code, ..} if code == "host_crashed" || code == "host_timeout")
+                    && INTERRUPTED_RUNTIMES
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .contains(&runtime.runtime_id)
+                {
+                    lifecycle_error(
+                        operation,
+                        &runtime.runtime_id,
+                        "interrupted",
+                        "The invocation was interrupted by a requested runtime stop.",
+                        "",
+                    )
+                } else {
+                    error
+                };
                 if matches!(
                     &error,
                     FabricError::AdapterLifecycleOperation { code, .. } if code == "host_timeout"
@@ -2431,7 +3605,8 @@ fn run_local_host_invocation_with_timeout(
             serde_json::to_value(&agent_result.extensions).map_err(FabricError::SerializeJson)?,
         );
     }
-    Ok(RunResult {
+    let mut result = RunResult {
+        session_ref: runtime.session_ref.clone(),
         agent_name: plan.agent_name.clone(),
         harness: harness(plan),
         adapter_kind: adapter_kind(plan),
@@ -2452,7 +3627,11 @@ fn run_local_host_invocation_with_timeout(
             .collect(),
         events,
         metadata,
-    })
+    };
+    if let Some(limits) = plan.config.runtime.response_limits {
+        response_limits::enforce_local_artifacts(&mut result, limits)?;
+    }
+    Ok(result)
 }
 
 fn invalidate_timed_out_local_host(
@@ -2460,6 +3639,22 @@ fn invalidate_timed_out_local_host(
     expected_host: &Arc<Mutex<LocalAdapterHost>>,
     host: &mut LocalAdapterHost,
 ) {
+    invalidate_timed_out_local_host_with(runtime_id, expected_host, host, terminate_local_host);
+}
+
+fn invalidate_timed_out_local_host_with(
+    runtime_id: &str,
+    expected_host: &Arc<Mutex<LocalAdapterHost>>,
+    host: &mut LocalAdapterHost,
+    terminate: impl FnOnce(&mut LocalAdapterHost) -> std::io::Result<()>,
+) {
+    host.cleanup_pending = true;
+    host.invocation_unavailable = true;
+    if terminate(host).is_err() {
+        host.cleanup_discovery_pending = true;
+        return;
+    }
+    host.cleanup_pending = false;
     {
         let mut hosts = local_hosts();
         if hosts
@@ -2467,11 +3662,9 @@ fn invalidate_timed_out_local_host(
             .is_some_and(|host| Arc::ptr_eq(host, expected_host))
         {
             hosts.remove(runtime_id);
-            local_host_processes().remove(runtime_id);
         }
     }
 
-    let _ = terminate_local_host(host);
     let _ = remove_local_host_files(host);
 }
 
@@ -2534,6 +3727,7 @@ fn local_host_stop_event(
     runtime: &RuntimeHandle,
     already_stopped: bool,
     host_crashed: bool,
+    interrupted: bool,
 ) -> FabricEvent {
     event_with_metadata(
         "runtime_stop",
@@ -2545,40 +3739,60 @@ fn local_host_stop_event(
             ),
             ("already_stopped".to_string(), Value::Bool(already_stopped)),
             ("host_crashed".to_string(), Value::Bool(host_crashed)),
+            (
+                "code".to_string(),
+                if interrupted {
+                    Value::String("interrupted".into())
+                } else {
+                    Value::Null
+                },
+            ),
         ]),
     )
 }
 
 fn stop_service_host(record: &mut LocalServiceRecord) -> Result<()> {
+    record.host.cleanup_pending = true;
+    #[cfg(unix)]
+    remember_host_descendants(&mut record.host).map_err(|_| {
+        lifecycle_error(
+            AdapterLifecycleOperation::Stop,
+            &record.runtime.runtime_id,
+            "cleanup_unconfirmed",
+            "Owned service descendants could not be inspected.",
+            "",
+        )
+    })?;
     let request =
         AdapterLifecycleRequest::new(AdapterLifecycleRequestKind::Stop(AdapterLifecycleStop {
             runtime_id: record.runtime.runtime_id.clone(),
         }));
+    let stop_timeout = record.host.stop_timeout;
     let result = exchange_lifecycle_message(
         &mut record.host,
         &record.runtime.runtime_id,
         &request,
-        LOCAL_HOST_STOP_TIMEOUT,
+        stop_timeout,
     );
     let termination = terminate_local_host(&mut record.host);
     let diagnostics = local_host_diagnostics(&record.host);
-    let removal = remove_local_host_files(&record.host);
     let host_crashed = matches!(
         &result,
         Err(FabricError::AdapterLifecycleOperation { code, .. }) if code == "host_crashed"
     );
-    if !host_crashed {
-        result?;
-    }
     termination.map_err(|source| {
         lifecycle_error(
             AdapterLifecycleOperation::Stop,
             &record.runtime.runtime_id,
-            "host_termination_failed",
+            "cleanup_unconfirmed",
             format!("persistent service host could not be terminated: {source}"),
             diagnostics,
         )
     })?;
+    let removal = remove_local_host_files(&record.host);
+    if !host_crashed {
+        result?;
+    }
     removal.map_err(|source| {
         lifecycle_error(
             AdapterLifecycleOperation::Stop,
@@ -2617,6 +3831,13 @@ fn service_release_event(service: &ServiceHandle, already_released: bool) -> Fab
     )
 }
 
+// Keep identity-checked snapshots even if interruption fails before the host lock is released.
+static INTERRUPTED_RUNTIMES: LazyLock<Mutex<BTreeSet<String>>> =
+    LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+static STOPPING_PROCESSES: LazyLock<Mutex<BTreeMap<String, Vec<LocalHostProcess>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
 fn local_hosts() -> std::sync::MutexGuard<'static, BTreeMap<String, Arc<Mutex<LocalAdapterHost>>>> {
     LOCAL_HOSTS
         .lock()
@@ -2629,6 +3850,113 @@ fn local_host_processes() -> std::sync::MutexGuard<'static, BTreeMap<String, Loc
         .unwrap_or_else(|error| error.into_inner())
 }
 
+/// Read retained host exit evidence without taking the invocation lock.
+/// Release the process registry before inspecting the process.
+pub(crate) fn local_host_has_exited(runtime_id: &str) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        let control = windows_host_controls().get(runtime_id).cloned()?;
+        control.has_exited()
+    }
+    #[cfg(not(windows))]
+    {
+        let process = local_host_processes().get(runtime_id).cloned()?;
+        process.has_exited()
+    }
+}
+
+// Keep owned handles outside the invocation lock and after timeout eviction.
+// Handles continue to identify the same kernel objects even if PIDs are reused.
+#[cfg(windows)]
+struct WindowsHostControl {
+    process: std::os::windows::io::OwnedHandle,
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+#[cfg(windows)]
+impl WindowsHostControl {
+    fn capture(
+        child: &Child,
+        job: Option<std::os::windows::io::OwnedHandle>,
+    ) -> std::io::Result<Self> {
+        use std::os::windows::io::AsHandle;
+        let job =
+            job.ok_or_else(|| std::io::Error::other("owned Windows process job is unavailable"))?;
+        Ok(Self {
+            process: child.as_handle().try_clone_to_owned()?,
+            job: Some(job),
+        })
+    }
+
+    fn has_exited(&self) -> Option<bool> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        // SAFETY: this owned process handle stays valid throughout the probe.
+        match unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                self.process.as_raw_handle(),
+                0,
+            )
+        } {
+            WAIT_OBJECT_0 => Some(true),
+            WAIT_TIMEOUT => Some(false),
+            _ => None,
+        }
+    }
+
+    fn cleanup_confirmed(&self) -> Option<bool> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+        match self.has_exited() {
+            Some(true) => {}
+            other => return other,
+        }
+        let Some(job) = &self.job else {
+            return None;
+        };
+        // SAFETY: this is a plain output structure with no invalid bit patterns.
+        let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the job handle is owned; the writable buffer matches the class and size.
+        let queried = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of_val(&accounting) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (queried != 0).then_some(accounting.ActiveProcesses == 0)
+    }
+
+    fn interrupt(&self) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        let job = self
+            .job
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("owned Windows process tree is unavailable"))?;
+        // SAFETY: this job handle belongs to the runtime, including its descendants.
+        if unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(job.as_raw_handle(), 1)
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_host_controls()
+-> std::sync::MutexGuard<'static, BTreeMap<String, Arc<WindowsHostControl>>> {
+    WINDOWS_HOST_CONTROLS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
 fn local_services()
 -> std::sync::MutexGuard<'static, BTreeMap<String, Arc<Mutex<LocalServiceRecord>>>> {
     LOCAL_SERVICES
@@ -2636,11 +3964,38 @@ fn local_services()
         .unwrap_or_else(|error| error.into_inner())
 }
 
-pub(crate) fn local_host_directory(id: &str) -> PathBuf {
-    std::env::temp_dir()
-        .join("nemo-fabric")
-        .join("hosts")
-        .join(id)
+pub(crate) fn local_host_directory(id: &str) -> Result<PathBuf> {
+    if let Some(directory) = LOCAL_HOST_DIRECTORIES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(id)
+    {
+        return Ok(directory.clone());
+    }
+    Ok(default_artifact_root()?.join("hosts").join(id))
+}
+
+/// Where a host's records go: under the configured artifact root when there is
+/// one, so a sandbox whose home and temporary directories aren't private to the
+/// user can still run hosts, and otherwise in default local storage.
+fn local_host_path(artifacts: &ArtifactManifest, id: &str) -> Result<PathBuf> {
+    match &artifacts.root {
+        Some(root) => {
+            let root = std::fs::canonicalize(root).map_err(|source| FabricError::Write {
+                path: root.clone(),
+                source,
+            })?;
+            Ok(root.join(".fabric").join("hosts").join(id))
+        }
+        None => Ok(default_artifact_root()?.join("hosts").join(id)),
+    }
+}
+
+fn create_local_host_directory(artifacts: &ArtifactManifest, id: &str) -> Result<PathBuf> {
+    match &artifacts.root {
+        Some(root) => results::configured_host_directory(root, id),
+        None => results::host_directory(&default_artifact_root()?, id),
+    }
 }
 
 fn spawn_local_host(
@@ -2649,17 +4004,38 @@ fn spawn_local_host(
     artifacts: ArtifactManifest,
     relay_config: Option<RelayRuntimeConfig>,
     environment_env: BTreeMap<String, String>,
+    service_state_lock: Option<File>,
 ) -> Result<LocalAdapterHost> {
-    let runtime_dir = local_host_directory(&runtime.runtime_id);
-    std::fs::create_dir_all(&runtime_dir).map_err(|source| FabricError::Write {
-        path: runtime_dir.clone(),
-        source,
-    })?;
+    let stop_timeout = local_host_stop_timeout(plan)?;
+    let state_dir = agent_state_dir(plan, &artifacts)?;
+    let scope = cleanup_scope(plan, state_dir.as_deref(), runtime.service_id.as_deref());
+    retry_pending_local_cleanup(&scope, AdapterLifecycleOperation::Start)?;
+    // A connected host inherits a duplicate of its service's lock, so either
+    // host can finish cleanup without releasing the other host's protection.
+    let state_lock = match service_state_lock {
+        Some(lock) => Some(lock),
+        None if runtime.service_id.is_none() => lock_agent_state(plan, &artifacts)?,
+        None => None,
+    };
+    // Lock acquisition creates retained storage, allowing its physical path to resolve.
+    let scope = cleanup_scope(plan, state_dir.as_deref(), runtime.service_id.as_deref());
+    let runtime_dir = create_local_host_directory(&artifacts, &runtime.runtime_id)?;
+    let configured_root = artifacts.root.is_some();
     let stderr_path = runtime_dir.join("host.stderr.log");
-    let stderr = File::create(&stderr_path).map_err(|source| FabricError::Write {
-        path: stderr_path.clone(),
-        source,
-    })?;
+    let mut stderr_options = std::fs::OpenOptions::new();
+    stderr_options.write(true).create(true).truncate(true);
+    // Never write host output through a link someone else placed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        stderr_options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let stderr = stderr_options
+        .open(&stderr_path)
+        .map_err(|source| FabricError::Write {
+            path: stderr_path.clone(),
+            source,
+        })?;
     let (mut command, command_display) = match local_host_command(plan, runtime) {
         Ok(command) => command,
         Err(error) => {
@@ -2668,6 +4044,7 @@ fn spawn_local_host(
         }
     };
     command
+        .env_remove("FABRIC_STATE_LOCK_FD")
         .envs(&environment_env)
         .env("FABRIC_RUNTIME_ID", &runtime.runtime_id)
         .env("FABRIC_HOME", &runtime_dir)
@@ -2675,6 +4052,27 @@ fn spawn_local_host(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(stderr));
+    // The host inherits the state lock, so the state stays locked until the
+    // host exits too, even when this process exits or crashes first.
+    #[cfg(unix)]
+    if let Some(lock) = &state_lock {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let fd = lock.as_raw_fd();
+        command.env("FABRIC_STATE_LOCK_FD", fd.to_string());
+        // SAFETY: fcntl is async-signal-safe; the descriptor remains owned by
+        // state_lock across spawn. The native host must retain writer exclusion
+        // if core exits before its child does.
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     if let Some(root) = artifacts.root.as_ref() {
         command.env("FABRIC_ARTIFACTS", root);
     }
@@ -2695,7 +4093,18 @@ fn spawn_local_host(
         }
     };
     #[cfg(windows)]
-    let job = host_job(&child);
+    let control = match WindowsHostControl::capture(&child, host_job(&child)) {
+        Ok(control) => Arc::new(control),
+        Err(source) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&runtime_dir);
+            return Err(FabricError::ProcessRunner {
+                command: command_display,
+                source,
+            });
+        }
+    };
     #[cfg(windows)]
     if let Err(source) = resume_host(child.id()) {
         let _ = child.kill();
@@ -2763,13 +4172,31 @@ fn spawn_local_host(
             source,
         });
     }
+    // Registered only once the host exists, so a failed start leaves no
+    // entry; removing the host's files drops it.
+    if configured_root {
+        LOCAL_HOST_DIRECTORIES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(runtime.runtime_id.clone(), runtime_dir.clone());
+    }
     Ok(LocalAdapterHost {
+        stop_timeout,
+        cleanup_pending: false,
+        cleanup_scope: scope,
+        #[cfg(unix)]
+        descendants: Vec::new(),
+        session_ref: None,
+        session_invalidated: false,
         service_execution: None,
         execution: crate::provenance::core_snapshot(&plan.config.provenance),
         adapter_execution: None,
         child,
+        invocation_unavailable: false,
+        cleanup_discovery_pending: false,
+        pending_stop: Vec::new(),
         #[cfg(windows)]
-        job,
+        control,
         stdin,
         responses,
         command: command_display,
@@ -2779,7 +4206,25 @@ fn spawn_local_host(
         artifacts,
         relay_config,
         environment_env,
+        _state_lock: state_lock,
     })
+}
+
+fn local_host_stop_timeout(plan: &RunPlan) -> Result<Duration> {
+    let Some(value) = plan
+        .adapter_descriptor
+        .as_ref()
+        .and_then(|adapter| adapter.descriptor.runner.get("stop_timeout_seconds"))
+    else {
+        return Ok(LOCAL_HOST_STOP_TIMEOUT);
+    };
+    match value.as_u64() {
+        Some(seconds @ 1..=300) => Ok(Duration::from_secs(seconds)),
+        _ => Err(FabricError::InvalidConfig {
+            field: "runner.stop_timeout_seconds".to_string(),
+            reason: "must be an integer between 1 and 300".to_string(),
+        }),
+    }
 }
 
 fn local_host_command(plan: &RunPlan, runtime: &RuntimeHandle) -> Result<(Command, String)> {
@@ -2849,8 +4294,19 @@ fn exchange_lifecycle_message(
     host: &mut LocalAdapterHost,
     runtime_id: &str,
     request: &AdapterLifecycleRequest,
-    timeout: Duration,
+    timeout: impl Into<Option<Duration>>,
 ) -> Result<Value> {
+    exchange_lifecycle_message_with_dispatch(host, runtime_id, request, timeout, || {})
+}
+
+fn exchange_lifecycle_message_with_dispatch(
+    host: &mut LocalAdapterHost,
+    runtime_id: &str,
+    request: &AdapterLifecycleRequest,
+    timeout: impl Into<Option<Duration>>,
+    before_dispatch: impl FnOnce(),
+) -> Result<Value> {
+    let timeout = timeout.into();
     let operation = request.operation();
     if let Some(status) = host.child.try_wait().map_err(|source| {
         lifecycle_error(
@@ -2874,6 +4330,9 @@ fn exchange_lifecycle_message(
     }
     let mut message = serde_json::to_string(request).map_err(FabricError::SerializeJson)?;
     message.push('\n');
+    // A write can fail after partial delivery, so retain the reservation from
+    // the first possible dispatch rather than treating a write error as safe.
+    before_dispatch();
     if let Err(source) = host
         .stdin
         .write_all(message.as_bytes())
@@ -2897,20 +4356,36 @@ fn exchange_lifecycle_message(
         ));
     }
 
-    let line = match host.responses.recv_timeout(timeout) {
+    let received = match timeout {
+        Some(timeout) => host.responses.recv_timeout(timeout),
+        None => host
+            .responses
+            .recv()
+            .map_err(|_| RecvTimeoutError::Disconnected),
+    };
+    let line = match received {
         Ok(line) => line,
         Err(RecvTimeoutError::Timeout) => {
-            return Err(lifecycle_error(
-                operation,
-                runtime_id,
-                "host_timeout",
-                format!(
-                    "persistent local adapter host did not complete {} within {} ms",
+            let timeout = timeout.expect("finite receive deadline");
+            return Err(FabricError::AdapterLifecycleOperation {
+                operation: operation.as_str(),
+                runtime_id: runtime_id.to_string(),
+                code: "host_timeout".to_string(),
+                message: format!(
+                    "Fabric runtime did not complete {} within {} seconds",
                     operation.as_str(),
-                    timeout.as_millis()
+                    timeout.as_secs_f64()
                 ),
-                local_host_diagnostics(host),
-            ));
+                diagnostics: local_host_diagnostics(host),
+                metadata: BTreeMap::from([
+                    ("owner".to_string(), serde_json::json!("fabric_runtime")),
+                    (
+                        "timeout_seconds".to_string(),
+                        serde_json::json!(timeout.as_secs_f64()),
+                    ),
+                    ("cause_code".to_string(), serde_json::json!("host_timeout")),
+                ]),
+            });
         }
         Err(RecvTimeoutError::Disconnected) => {
             return Err(lifecycle_error(
@@ -2999,13 +4474,14 @@ fn exchange_lifecycle_message(
                 diagnostics.push_str("adapter metadata: ");
                 diagnostics.push_str(&metadata);
             }
-            Err(lifecycle_error(
-                operation,
-                runtime_id,
-                error.code,
-                error.message,
+            Err(FabricError::AdapterLifecycleOperation {
+                operation: operation.as_str(),
+                runtime_id: runtime_id.to_string(),
+                code: error.code,
+                message: error.message,
                 diagnostics,
-            ))
+                metadata: error.metadata,
+            })
         }
     }
 }
@@ -3023,6 +4499,7 @@ fn lifecycle_error(
         code: code.into(),
         message: message.into(),
         diagnostics: diagnostics.into(),
+        metadata: BTreeMap::new(),
     }
 }
 
@@ -3043,141 +4520,253 @@ fn take_local_host_stderr(host: &mut LocalAdapterHost) -> String {
     String::from_utf8_lossy(&bytes[start..]).into_owned()
 }
 
-fn terminate_local_host(host: &mut LocalAdapterHost) -> std::io::Result<()> {
-    if host.child.try_wait()?.is_some() {
-        return Ok(());
-    }
-    // Snapshot before the grace wait: once the host exits, its children are
-    // re-parented and can no longer be found from its PID.
-    #[cfg(unix)]
-    let mut descendants = host_descendants(host.child.id());
-    let deadline = Instant::now() + LOCAL_HOST_EXIT_GRACE;
-    loop {
-        if host.child.try_wait()?.is_some() {
-            #[cfg(unix)]
-            kill_pids(&descendants);
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+fn retain_failed_start(
+    runtime: &RuntimeHandle,
+    host: LocalAdapterHost,
+    cause: FabricError,
+) -> FabricError {
+    retain_failed_start_with(runtime, host, cause, terminate_local_host)
+}
 
+fn retain_failed_start_with(
+    runtime: &RuntimeHandle,
+    mut host: LocalAdapterHost,
+    cause: FabricError,
+    terminate: impl FnOnce(&mut LocalAdapterHost) -> std::io::Result<()>,
+) -> FabricError {
+    let process = LocalHostProcess::new(host.child.id(), SystemTime::now());
+    let terminated = terminate(&mut host).is_ok();
+    if terminated && remove_local_host_files(&host).is_ok() {
+        return cause;
+    }
+    let diagnostic_path = host.runtime_dir.join("startup-error.log");
+    let mut options = File::options();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
-        // Also reach processes the host started during the grace wait.
-        descendants.extend(host_descendants(host.child.id()));
-        kill_pids(&descendants);
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let diagnostics = options
+        .open(&diagnostic_path)
+        .and_then(|mut file| {
+            file.write_all(cause.to_string().as_bytes())?;
+            file.sync_all()
+        })
+        .map(|()| diagnostic_path.display().to_string())
+        .unwrap_or_else(|_| "Startup diagnostics could not be saved".to_string());
+    let cause = lifecycle_error(
+        AdapterLifecycleOperation::Start,
+        &runtime.runtime_id,
+        "cleanup_unconfirmed",
+        "failed start left native cleanup unconfirmed",
+        diagnostics,
+    );
+    host.cleanup_pending = true;
+    PENDING_LOCAL_CLEANUP
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(runtime.runtime_id.clone(), host.cleanup_scope.clone());
+    host.invocation_unavailable = true;
+    host.cleanup_discovery_pending |= !terminated;
+    #[cfg(windows)]
+    windows_host_controls().insert(runtime.runtime_id.clone(), host.control.clone());
+    local_host_processes().insert(runtime.runtime_id.clone(), process);
+    local_hosts().insert(runtime.runtime_id.clone(), Arc::new(Mutex::new(host)));
+    FabricError::RuntimeCleanupPending(Box::new(crate::RuntimeCleanupPending::new(
+        runtime.clone(),
+        None,
+        cause,
+    )))
+}
+
+fn terminate_local_host(host: &mut LocalAdapterHost) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::FAIL_NEXT_HOST_TERMINATION.with(|fail| fail.replace(false)) {
+        return Err(std::io::Error::other("simulated host termination failure"));
+    }
+    #[cfg(unix)]
+    remember_host_descendants(host)?;
+    let deadline = Instant::now() + LOCAL_HOST_EXIT_GRACE;
+    while host.child.try_wait()?.is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    #[cfg(unix)]
+    {
+        remember_host_descendants(host)?;
+        for process in &host.descendants {
+            if process.has_exited() == Some(true) {
+                continue;
+            }
+            if !process.is_current() {
+                // A child can exit between the exit check and identity check.
+                if process.has_exited() == Some(true) {
+                    continue;
+                }
+                return Err(std::io::Error::other(
+                    "owned child identity could not be confirmed",
+                ));
+            }
+            // SAFETY: the recorded identity still belongs to this host's child.
+            if unsafe { libc::kill(process.pid() as libc::pid_t, libc::SIGKILL) } != 0
+                && process.has_exited() != Some(true)
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
     }
     #[cfg(windows)]
-    if let Some(job) = &host.job
+    if let Some(job) = &host.control.job {
         // SAFETY: the host owns this job handle until it is dropped.
-        && unsafe {
+        if unsafe {
             windows_sys::Win32::System::JobObjects::TerminateJobObject(
                 std::os::windows::io::AsRawHandle::as_raw_handle(job),
                 1,
             )
-        } != 0
-    {
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    if host.child.try_wait()?.is_none() {
+        if let Err(source) = host.child.kill()
+            && host.child.try_wait()?.is_none()
+        {
+            return Err(source);
+        }
         host.child.wait()?;
+    }
+    #[cfg(unix)]
+    {
+        let deadline = Instant::now() + LOCAL_HOST_EXIT_GRACE;
+        while host
+            .descendants
+            .iter()
+            .any(|process| process.has_exited() != Some(true))
+        {
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::other(
+                    "owned native children have not exited",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        host.descendants.clear();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remember_host_descendants(host: &mut LocalAdapterHost) -> std::io::Result<()> {
+    // An exited host's PID can be reused. Never discover children from that PID.
+    if !matches!(host.child.try_wait(), Ok(None)) {
         return Ok(());
     }
-    if let Err(source) = host.child.kill()
-        && host.child.try_wait()?.is_none()
-    {
-        return Err(source);
+    host.descendants
+        .retain(|process| process.has_exited() != Some(true));
+    for pid in host_descendants(host.child.id())? {
+        if !host
+            .descendants
+            .iter()
+            .any(|process| process.pid() == pid as u32)
+        {
+            host.descendants
+                .push(LocalHostProcess::new(pid as u32, SystemTime::now()));
+        }
     }
-    host.child.wait()?;
+    host.cleanup_discovery_pending = false;
     Ok(())
 }
 
 /// Lists every live descendant of a host, including children that started
 /// their own session. Processes that already detached from the host's process
-/// tree cannot be found this way, so cleanup stays best-effort.
+/// tree cannot be found this way. Listing failures must remain unconfirmed.
 #[cfg(unix)]
-fn host_descendants(host_pid: u32) -> Vec<libc::pid_t> {
-    let Ok(host_pid) = libc::pid_t::try_from(host_pid) else {
-        return Vec::new();
-    };
+fn host_descendants(host_pid: u32) -> std::io::Result<Vec<libc::pid_t>> {
+    host_descendants_with(host_pid, child_pids)
+}
+
+#[cfg(unix)]
+fn host_descendants_with(
+    host_pid: u32,
+    mut children: impl FnMut(libc::pid_t) -> std::io::Result<Vec<libc::pid_t>>,
+) -> std::io::Result<Vec<libc::pid_t>> {
+    let host_pid = libc::pid_t::try_from(host_pid)
+        .map_err(|_| std::io::Error::other("process identity is invalid"))?;
     // Snapshot the whole tree first: killed processes' children are re-parented.
     let mut descendants = Vec::new();
     let mut parents = vec![host_pid];
     while let Some(parent) = parents.pop() {
-        let children = child_pids(parent);
-        parents.extend(&children);
-        descendants.extend(children);
+        let listed = children(parent)?;
+        parents.extend(&listed);
+        descendants.extend(listed);
     }
-    descendants
-}
-
-#[cfg(unix)]
-fn kill_pids(pids: &[libc::pid_t]) {
-    for &pid in pids {
-        // SAFETY: kill has no memory-safety preconditions. PIDs are allocated
-        // sequentially, so reuse within the exit grace is not a practical risk.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-    }
+    Ok(descendants)
 }
 
 #[cfg(target_os = "linux")]
-fn child_pids(parent: libc::pid_t) -> Vec<libc::pid_t> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-            // The command name may contain spaces or parentheses; the parent PID
-            // is the second field after it.
-            let ppid: libc::pid_t = stat
-                .rsplit_once(')')?
-                .1
-                .split_whitespace()
-                .nth(1)?
-                .parse()
-                .ok()?;
-            (ppid == parent).then_some(pid)
-        })
-        .collect()
+fn child_pids(parent: libc::pid_t) -> std::io::Result<Vec<libc::pid_t>> {
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|value| value.parse().ok())
+        else {
+            continue;
+        };
+        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let ppid = stat
+            .rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<libc::pid_t>().ok())
+            .ok_or_else(|| std::io::Error::other("process parent is unreadable"))?;
+        if ppid == parent {
+            children.push(pid);
+        }
+    }
+    Ok(children)
 }
 
 #[cfg(target_os = "macos")]
-fn child_pids(parent: libc::pid_t) -> Vec<libc::pid_t> {
+fn child_pids(parent: libc::pid_t) -> std::io::Result<Vec<libc::pid_t>> {
     let mut children = vec![0; 64];
     loop {
-        let Ok(bytes) = i32::try_from(std::mem::size_of_val(children.as_slice())) else {
-            return Vec::new();
-        };
+        let bytes = i32::try_from(std::mem::size_of_val(children.as_slice()))
+            .map_err(|_| std::io::Error::other("process child list is too large"))?;
         // SAFETY: the buffer is writable and sized in bytes as libproc requires.
         let count =
             unsafe { libc::proc_listchildpids(parent, children.as_mut_ptr().cast(), bytes) };
-        let Ok(count) = usize::try_from(count) else {
-            return Vec::new();
-        };
+        let count = usize::try_from(count).map_err(|_| std::io::Error::last_os_error())?;
         if count < children.len() {
             children.truncate(count);
-            return children;
+            return Ok(children);
         }
         children.resize(children.len() * 2, 0);
     }
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn child_pids(_parent: libc::pid_t) -> Vec<libc::pid_t> {
-    Vec::new()
+fn child_pids(_parent: libc::pid_t) -> std::io::Result<Vec<libc::pid_t>> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 /// Puts the suspended host in a job object so a forced kill reaches every
 /// process it starts, even through launchers or other intermediates that
-/// already exited. Like Cargo, fall back to killing only the host if the job
-/// is unavailable.
+/// already exited. Closing the last job handle also terminates its processes.
 #[cfg(windows)]
 fn host_job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
 
     // SAFETY: null security attributes and name are allowed; null means failure.
     let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -3186,6 +4775,21 @@ fn host_job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
     }
     // SAFETY: CreateJobObjectW returned a new handle that nothing else owns.
     let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    // SAFETY: this job information structure accepts an all-zero initialization.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the owned job and readable buffer match the information class and size.
+    if unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
     // SAFETY: both handles stay valid for the duration of the call.
     let assigned = unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
     (assigned != 0).then_some(job)
@@ -3242,10 +4846,16 @@ fn resume_host(pid: u32) -> std::io::Result<()> {
 
 fn remove_local_host_files(host: &LocalAdapterHost) -> std::io::Result<()> {
     match std::fs::remove_dir_all(&host.runtime_dir) {
-        Ok(()) => Ok(()),
-        Err(source) if source.kind() == ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(source),
+        Ok(()) => {}
+        Err(source) if source.kind() == ErrorKind::NotFound => {}
+        Err(source) => return Err(source),
     }
+    // A failed removal keeps the entry so a retried cleanup finds the files.
+    LOCAL_HOST_DIRECTORIES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|_, directory| *directory != host.runtime_dir);
+    Ok(())
 }
 
 fn adapter_id(plan: &RunPlan) -> Option<String> {
@@ -3337,6 +4947,9 @@ fn adapter_lifecycle_start(
     service: Option<AdapterServiceContext>,
 ) -> Result<AdapterLifecycleStart> {
     let config = adapter_lifecycle_config(plan);
+    let mut runtime_context =
+        adapter_runtime_context(plan, runtime, invocation, artifacts, relay_config)?;
+    runtime_context.session_ref = crate::session::selection(plan)?;
     Ok(AdapterLifecycleStart {
         provenance: crate::ProvenanceConfig {
             enabled: plan.config.provenance.enabled,
@@ -3345,13 +4958,7 @@ fn adapter_lifecycle_start(
         agent_name: plan.agent_name.clone(),
         base_dir: absolute_path(plan.base_dir.clone())?,
         config,
-        runtime_context: adapter_runtime_context(
-            plan,
-            runtime,
-            invocation,
-            artifacts,
-            relay_config,
-        )?,
+        runtime_context,
         capability_plan: plan.capability_plan.clone(),
         telemetry_plan: plan.telemetry_plan.clone(),
         service,
@@ -3399,6 +5006,7 @@ fn project_agent_run_request(request: &RunRequest) -> Result<AgentRunRequest> {
         None => BTreeMap::new(),
     };
     Ok(AgentRunRequest {
+        acknowledge_recovery: request.acknowledge_recovery,
         input: request.input.clone(),
         relay_session_root: request.relay_session_root.clone(),
         context: request.context.clone(),
@@ -3472,6 +5080,7 @@ fn adapter_runtime_context(
     let mut environment = runtime.environment.clone();
     resolve_named_environment(plan, &mut environment.env)?;
     Ok(RuntimeContext {
+        session_ref: None,
         runtime_id: runtime.runtime_id.clone(),
         invocation_id: invocation.invocation_id.clone(),
         request_id: invocation.request_id.clone(),
@@ -3479,8 +5088,114 @@ fn adapter_runtime_context(
         artifacts: artifacts.clone(),
         telemetry: runtime_telemetry_context(plan, relay_config),
         deadline_millis: None,
+        state_dir: agent_state_dir(plan, artifacts)?,
     })
 }
+
+/// The folder that keeps an agent's native state across its runtimes when
+/// `runtime.keep_state` is set: `<artifact root>/.fabric/state/<adapter id>/<agent name>`.
+/// The adapter ID keeps another harness from reading the state if the agent's
+/// adapter changes.
+fn agent_state_dir(plan: &RunPlan, artifacts: &ArtifactManifest) -> Result<Option<PathBuf>> {
+    if !plan.config.runtime.keep_state {
+        return Ok(None);
+    }
+    let Some(root) = artifacts.root.as_ref() else {
+        return Err(FabricError::InvalidConfig {
+            field: "runtime.keep_state".to_string(),
+            reason: "requires an artifact directory, from runtime.artifacts or the environment"
+                .to_string(),
+        });
+    };
+    if let Some(session_ref) = crate::session::selection(plan)? {
+        return crate::session::resolve_storage(root, &session_ref).map(Some);
+    }
+    // A deserialized plan can carry any agent name, so check it again here.
+    if !is_one_folder_name(&plan.agent_name) {
+        return Err(FabricError::InvalidConfig {
+            field: "agent_name".to_string(),
+            reason: "must be one folder name when runtime.keep_state is set".to_string(),
+        });
+    }
+    // A local descriptor can declare any adapter ID, so check it the same way.
+    let adapter = adapter_id(plan).unwrap_or_else(|| harness(plan));
+    if !is_one_folder_name(&adapter) {
+        return Err(FabricError::InvalidConfig {
+            field: "adapter_id".to_string(),
+            reason: "must be one folder name when runtime.keep_state is set".to_string(),
+        });
+    }
+    absolute_path(
+        root.join(".fabric")
+            .join("state")
+            .join(adapter)
+            .join(&plan.agent_name),
+    )
+    .map(Some)
+}
+
+/// Takes the agent's state folder for one runtime. The lock lasts while the
+/// returned file is open here or, on Unix, in an adapter host that inherits
+/// it. The operating system releases the lock after all descriptors close.
+fn lock_agent_state(plan: &RunPlan, artifacts: &ArtifactManifest) -> Result<Option<File>> {
+    let Some(state_dir) = agent_state_dir(plan, artifacts)? else {
+        return Ok(None);
+    };
+    let state_dir = crate::session::prepare_storage_home(
+        artifacts.root.as_ref().expect("retained storage root"),
+        &adapter_id(plan).unwrap_or_else(|| harness(plan)),
+        &state_dir,
+    )?;
+    // Kept state can hold conversations and credentials: only its owner may
+    // read it, including a folder that an earlier runtime created.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+            |source| FabricError::Write {
+                path: state_dir.clone(),
+                source,
+            },
+        )?;
+    }
+    // The lock sits beside the folder, which the adapter owns and may replace.
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(state_dir.file_name().unwrap_or_default());
+    lock_name.push(".lock");
+    let lock_path = state_dir.with_file_name(lock_name);
+    let file = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|source| FabricError::Write {
+            path: lock_path.clone(),
+            source,
+        })?;
+    // A process that forks while another runtime holds the lock, such as one
+    // starting another host, keeps the lock until it execs, so wait briefly
+    // before deciding that the state is in use.
+    let deadline = Instant::now() + STATE_LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(FabricError::StateInUse { path: state_dir });
+            }
+            Err(std::fs::TryLockError::Error(source)) => {
+                return Err(FabricError::Write {
+                    path: lock_path,
+                    source,
+                });
+            }
+        }
+    }
+}
+
+const STATE_LOCK_WAIT: Duration = Duration::from_millis(250);
 
 fn resolve_named_environment(plan: &RunPlan, env: &mut BTreeMap<String, String>) -> Result<()> {
     for name in plan
@@ -3837,7 +5552,7 @@ fn artifact_manifest(plan: &RunPlan) -> Result<ArtifactManifest> {
                 .and_then(|environment| environment.artifacts.clone())
         });
     if let Some(root) = &root {
-        std::fs::create_dir_all(root).map_err(|source| FabricError::Write {
+        results::create_artifact_root(root).map_err(|source| FabricError::Write {
             path: root.clone(),
             source,
         })?;
@@ -3856,16 +5571,8 @@ fn prepare_fabric_home(
     let root = manifest
         .root
         .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("nemo-fabric"));
-    let fabric_home = root
-        .join(".fabric")
-        .join(&runtime.runtime_id)
-        .join(&invocation.invocation_id);
-    std::fs::create_dir_all(&fabric_home).map_err(|source| FabricError::Write {
-        path: fabric_home.clone(),
-        source,
-    })?;
-    Ok(fabric_home)
+        .map_or_else(default_artifact_root, Ok)?;
+    results::invocation_directory(&root, &runtime.runtime_id, &invocation.invocation_id)
 }
 
 fn write_fabric_invocation(fabric_home: &Path, payload: &str) -> Result<PathBuf> {
@@ -3932,23 +5639,17 @@ fn collect_workspace_artifacts(
     if status_text.trim().is_empty() {
         return Ok(());
     }
-    let mut patch = String::new();
-    let Ok(diff) = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .arg("diff")
-        .arg("--binary")
-        .arg("--")
-        .arg(".")
-        .output()
-    else {
+    // NeMo Fabric-owned files include credentials and native session data.
+    // Exclude them when the artifact directory sits inside the workspace.
+    let fabric_owned: Vec<PathBuf> = manifest
+        .root
+        .iter()
+        .map(|root| root.join(".fabric"))
+        .collect();
+    let Some(mut patch) = tracked_workspace_patch(workspace, &fabric_owned) else {
         return Ok(());
     };
-    if !diff.status.success() {
-        return Ok(());
-    }
-    patch.push_str(&String::from_utf8_lossy(&diff.stdout));
-    patch.push_str(&untracked_workspace_patch(workspace)?);
+    patch.push_str(&untracked_workspace_patch(workspace, &fabric_owned)?);
     if patch.trim().is_empty() {
         return Ok(());
     }
@@ -3987,16 +5688,55 @@ fn collect_workspace_artifacts(
     Ok(())
 }
 
-fn untracked_workspace_patch(workspace: &Path) -> Result<String> {
-    let Ok(untracked) = Command::new("git")
+fn tracked_workspace_patch(workspace: &Path, excluded: &[PathBuf]) -> Option<String> {
+    let diff = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .arg("diff")
+        .arg("--binary")
+        .arg("--")
+        .arg(".")
+        .args(excluded_pathspecs(workspace, excluded))
+        .output()
+        .ok()?;
+    if !diff.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&diff.stdout).into_owned())
+}
+
+/// Git pathspecs that leave out each excluded path inside the workspace.
+fn excluded_pathspecs(workspace: &Path, excluded: &[PathBuf]) -> Vec<std::ffi::OsString> {
+    let workspace_root = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    excluded
+        .iter()
+        .filter_map(|path| {
+            let path = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let relative = path.strip_prefix(&workspace_root).ok()?;
+            // Match the path literally: a folder name such as "artifacts[1]"
+            // would otherwise be a pattern that also leaves out other paths.
+            let mut pathspec = std::ffi::OsString::from(":(exclude,literal)");
+            pathspec.push(relative);
+            Some(pathspec)
+        })
+        .collect()
+}
+
+fn untracked_workspace_patch(workspace: &Path, excluded: &[PathBuf]) -> Result<String> {
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(workspace)
         .arg("ls-files")
         .arg("--others")
         .arg("--exclude-standard")
         .arg("-z")
-        .output()
-    else {
+        .arg("--")
+        .arg(".")
+        .args(excluded_pathspecs(workspace, excluded));
+    let Ok(untracked) = command.output() else {
         return Ok(String::new());
     };
     if !untracked.status.success() || untracked.stdout.is_empty() {
@@ -4194,6 +5934,10 @@ mod tests {
     use super::*;
     use crate::config::{ResolveContext, TelemetryProvider, resolve_run_plan_from_config};
 
+    thread_local! {
+        pub(super) static FAIL_NEXT_HOST_TERMINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     fn local_host_plan(mode: &str) -> (PathBuf, RunPlan) {
         local_host_plan_with_relay(mode, false)
     }
@@ -4366,16 +6110,48 @@ for line in sys.stdin:
     message = json.loads(line)
     operation = message["operation"]
     if operation == "start":
+        if MODE == "connected_start_cleanup_failure" and message["payload"].get("service", {}).get("operation") == "connect":
+            import shutil
+            directory = os.environ["FABRIC_HOME"]
+            shutil.rmtree(directory)
+            with open(directory, "w", encoding="utf-8") as stream:
+                stream.write("startup cleanup requires a retry")
+            response("start", error=failure("start", "fixture_start_failure", "start rejected"))
+            continue
         if MODE == "start_failure":
             print("start diagnostic", file=sys.stderr, flush=True)
             response("start", error=failure("start", "fake_start", "start rejected"))
             sys.exit(16)
-        if MODE == "invoke_timeout_exit":
-            child = subprocess.Popen(["sleep", "30"])
+        if MODE in {"invoke_timeout_exit", "stop_exit_child"}:
+            child = (
+                subprocess.Popen([sys.executable, "-c", "import sys,time; reply=sys.stdin.readline(); time.sleep(.1); print(reply, end='', flush=True); time.sleep(30)"], stdin=subprocess.PIPE, text=True)
+                if MODE == "stop_exit_child" else subprocess.Popen(["sleep", "30"])
+            )
             root = os.path.dirname(os.environ["FABRIC_FAKE_HOST_STOP_MARKER"])
             with open(os.path.join(root, "child.pid"), "w", encoding="utf-8") as stream:
                 stream.write(str(child.pid))
+        if MODE == "child_after_start":
+            root = os.path.dirname(os.environ["FABRIC_FAKE_HOST_STOP_MARKER"])
+            ready = os.path.join(root, "child.ready")
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch(); time.sleep(30)", ready],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            deadline = time.monotonic() + 5
+            while not os.path.exists(ready):
+                if child.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("fixture child did not become ready")
+                time.sleep(0.01)
+            with open(os.path.join(root, "child.pid"), "w", encoding="utf-8") as stream:
+                stream.write(str(child.pid))
         service = message["payload"].get("service")
+        if MODE == "connect_failure_once" and service and service["operation"] == "connect":
+            failure_marker = os.environ["FABRIC_FAKE_HOST_STOP_MARKER"] + ".connect-failed"
+            if not os.path.exists(failure_marker):
+                with open(failure_marker, "w") as stream:
+                    stream.write("failed")
+                response("start", error=failure("start", "fake_start", "start rejected"))
+                sys.exit(16)
         if service and service["operation"] in {"prepare", "attach"}:
             with open(service["connection_path"], "w", encoding="utf-8") as stream:
                 json.dump({"fake": "connection"}, stream)
@@ -4386,7 +6162,10 @@ for line in sys.stdin:
                 "metadata": {"ready": True},
             })
         else:
-            response("start")
+            confirms_session = MODE == "durable_changed_result" or (
+                MODE == "durable_unconfirmed_resume" and not message["payload"]["runtime_context"].get("session_ref")
+            )
+            response("start", output={"session_id": "native-session"} if confirms_session else None)
         if MODE == "crash_after_start":
             os.close(0)
             print("host crashed intentionally", file=sys.stderr, flush=True)
@@ -4396,6 +6175,8 @@ for line in sys.stdin:
         invocations += 1
         if MODE == "invoke_stderr":
             print(f"diagnostic-{invocations}", file=sys.stderr, flush=True)
+        if MODE == "invoke_crash":
+            os._exit(17)
         if MODE == "invoke_timeout":
             print("invoke accepted without response", file=sys.stderr, flush=True)
             continue
@@ -4403,7 +6184,7 @@ for line in sys.stdin:
             # Exit during Fabric's grace wait and leave the child running.
             time.sleep(1)
             os._exit(0)
-        if MODE == "invoke_failure":
+        if MODE in {"invoke_failure", "invoke_failure_cleanup_failure"}:
             response("invoke", error=failure("invoke", "fake_invoke", "invoke rejected"))
             continue
         invocation = message["payload"]
@@ -4453,6 +6234,7 @@ for line in sys.stdin:
             "normalized_env": os.environ.get("FABRIC_NORMALIZED_ENV"),
             "context_env": invocation["runtime_context"]["environment"].get("env", {}),
             "deadline_millis": invocation["runtime_context"].get("deadline_millis"),
+            "state_dir": invocation["runtime_context"].get("state_dir"),
         }
         if MODE in {"adapter_reported_failure", "blank_error_code"}:
             result = {
@@ -4522,17 +6304,50 @@ for line in sys.stdin:
             }
         else:
             result = {"status": "succeeded", "output": output}
+        if MODE == "durable_changed_result":
+            result["session_id"] = "another-native-session"
         response(operation, output=result)
     elif operation == "stop":
+        if MODE == "stop_exit_child":
+            # Flush a reply only after the host exits. The child remains alive
+            # and inherits stdout, so Fabric cannot discover it from a dead host.
+            child.stdin.write(json.dumps({"operation": "stop", "outcome": {"status": "succeeded", "output": None}}) + "\n")
+            child.stdin.flush()
+            os._exit(0)
+        if MODE in {"cleanup_failure", "invoke_failure_cleanup_failure"}:
+            import shutil
+            directory = os.environ["FABRIC_HOME"]
+            shutil.rmtree(directory)
+            with open(directory, "w", encoding="utf-8") as stream:
+                stream.write("cleanup requires a retry")
+            root = os.path.dirname(os.environ["FABRIC_FAKE_HOST_STOP_MARKER"])
+            if os.path.exists(os.path.join(root, "fail-result-storage")):
+                os.chmod(os.path.join(root, "artifacts", ".fabric"), 0o777)
         if MODE == "stop_delay":
             with open(os.environ["FABRIC_FAKE_HOST_STOP_MARKER"], "w", encoding="utf-8") as stream:
                 stream.write("started")
             time.sleep(0.25)
+        if MODE == "stop_deadline":
+            error = failure("stop", "timeout", "adapter stop deadline expired")
+            error["metadata"] = {
+                "owner": "adapter", "timeout_seconds": 300, "cause_code": "adapter_stop_timeout",
+            }
+            response("stop", error=error)
+            sys.exit(18)
         if MODE == "stop_failure":
             response("stop", error=failure("stop", "fake_stop", "stop rejected"))
             sys.exit(18)
         response("stop")
         break
+else:
+    if MODE == "linger_after_exit":
+        # Outlive the process that started this host, as a host still
+        # stopping its harness after that process crashed would.
+        root = os.path.dirname(os.environ["FABRIC_FAKE_HOST_STOP_MARKER"])
+        with open(os.path.join(root, "host.pid.tmp"), "w", encoding="utf-8") as stream:
+            stream.write(str(os.getpid()))
+        os.replace(os.path.join(root, "host.pid.tmp"), os.path.join(root, "host.pid"))
+        time.sleep(30)
 "#,
         )
         .expect("write fake host");
@@ -4711,6 +6526,7 @@ for line in sys.stdin:
     #[test]
     fn sdk_run_result_preserves_ordered_telemetry_references() {
         let result = RunResult {
+            session_ref: None,
             agent_name: "agent".to_string(),
             harness: "harness".to_string(),
             adapter_kind: AdapterKind::Python,
@@ -4757,6 +6573,1326 @@ for line in sys.stdin:
 
     fn stopped_agents() -> Vec<String> {
         TEST_STOPPED_AGENTS.lock().expect("stop tracker").clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unlisted_parent_exit_remains_unconfirmed_on_stop_retry() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        let mut guard = host.lock().unwrap();
+        guard.child.kill().unwrap();
+        guard.child.wait().unwrap();
+        let first = stop_runtime(&plan, &runtime);
+        drop(guard);
+        let retried = stop_runtime(&plan, &runtime);
+        let retained = local_hosts().contains_key(&runtime.runtime_id);
+        // This fixture has no descendants; remove only its injected uncertainty
+        // after checking that production retry does not erase missing evidence.
+        frozen_process_trees().remove(&runtime.runtime_id);
+        stop_runtime(&plan, &runtime).unwrap();
+        assert!(
+            matches!(first, Err(FabricError::AdapterLifecycleOperation { code, .. }) if code == "cleanup_unconfirmed")
+        );
+        assert!(
+            matches!(retried, Err(FabricError::AdapterLifecycleOperation { code, .. }) if code == "cleanup_unconfirmed")
+        );
+        assert!(retained);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_start_discovery_error_retains_runtime_and_service_owners() {
+        for service in [false, true] {
+            let (root, plan) = local_host_plan("child_after_start");
+            let (runtime, host) = if service {
+                let handle = prepare_service(&plan).unwrap();
+                let record = local_services().remove(&handle.service_id).unwrap();
+                let record = Arc::try_unwrap(record).ok().unwrap().into_inner().unwrap();
+                (record.runtime, record.host)
+            } else {
+                let runtime = start_runtime(&plan).unwrap();
+                let host = local_hosts().remove(&runtime.runtime_id).unwrap();
+                let host = Arc::try_unwrap(host).ok().unwrap().into_inner().unwrap();
+                (runtime, host)
+            };
+            let child_pid: u32 = fs::read_to_string(root.join("child.pid"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let cause = lifecycle_error(
+                AdapterLifecycleOperation::Start,
+                &runtime.runtime_id,
+                "fixture_start_failure",
+                "PRIVATE_START_CAUSE",
+                "",
+            );
+            let error = retain_failed_start_with(&runtime, host, cause, |_| {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            });
+            assert!(!format!("{error:?}").contains("PRIVATE_START_CAUSE"));
+            assert!(!error.to_string().contains(&runtime.runtime_binding));
+            let FabricError::RuntimeCleanupPending(pending) = error else {
+                panic!("failed startup must retain cleanup context");
+            };
+            assert_eq!(pending.runtime(), &runtime);
+            assert!(local_hosts().contains_key(&runtime.runtime_id));
+            assert!(local_host_directory(&runtime.runtime_id).unwrap().exists());
+            let denied = invoke_runtime(&plan, &runtime, RunRequest::text("must not invoke"));
+            stop_runtime(&plan, pending.runtime()).unwrap();
+            #[cfg(unix)]
+            assert!(owned_process_has_exited(&LocalHostProcess::new(
+                child_pid,
+                SystemTime::now()
+            )));
+            #[cfg(windows)]
+            let _ = child_pid;
+            assert!(!local_hosts().contains_key(&runtime.runtime_id));
+            assert!(
+                matches!(denied, Err(FabricError::AdapterLifecycleOperation {code, ..}) if code == "host_unavailable")
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_connected_start_blocks_service_release_until_cleanup() {
+        let (root, plan) = local_host_plan("connected_start_cleanup_failure");
+        let service = prepare_service(&plan).unwrap();
+        let error = start_runtime_with_service(&plan, &service).unwrap_err();
+        let FabricError::RuntimeCleanupPending(context) = error else {
+            panic!("connected startup must retain cleanup context");
+        };
+        let release = release_service(&plan, &service);
+        assert!(
+            matches!(release, Err(FabricError::AdapterLifecycleOperation {code, ..}) if code == "cleanup_unconfirmed")
+        );
+        assert!(local_hosts().contains_key(&context.runtime().runtime_id));
+        let directory = local_host_directory(&context.runtime().runtime_id).unwrap();
+        assert!(directory.is_file());
+        fs::remove_file(&directory).unwrap();
+        fs::create_dir(&directory).unwrap();
+        stop_runtime(&plan, context.runtime()).unwrap();
+        release_service(&plan, &service).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retained_timeout_host_rejects_queued_and_later_invocations() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        let mut guard = host.lock().unwrap();
+        let queued_plan = plan.clone();
+        let queued_runtime = runtime.clone();
+        let queued = thread::spawn(move || {
+            invoke_runtime(&queued_plan, &queued_runtime, RunRequest::text("queued"))
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&host) < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "queued invocation did not acquire the host record"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        invalidate_timed_out_local_host_with(&runtime.runtime_id, &host, &mut guard, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        drop(guard);
+        let queued = queued.join().unwrap();
+        let later = invoke_runtime(&plan, &runtime, RunRequest::text("later"));
+        stop_runtime(&plan, &runtime).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        for outcome in [queued, later] {
+            assert!(
+                matches!(outcome, Err(FabricError::AdapterLifecycleOperation {code, ..}) if code == "host_unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn failed_timeout_termination_retains_the_host_for_stop_retry() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        let mut guard = host.lock().unwrap();
+        invalidate_timed_out_local_host_with(&runtime.runtime_id, &host, &mut guard, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        let retained = local_hosts().contains_key(&runtime.runtime_id);
+        let files_retained = guard.stderr_path.exists();
+        drop(guard);
+        stop_runtime(&plan, &runtime).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(retained);
+        assert!(files_retained);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_descendant_listing_cannot_be_an_empty_snapshot() {
+        let error = host_descendants_with(100, |parent| {
+            if parent == 100 {
+                Ok(vec![101])
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }
+        })
+        .expect_err("a descendant listing failure must propagate");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lost_parent_cleanup_terminates_known_frozen_processes() {
+        let (root, plan) = local_host_plan("child_after_start");
+        let runtime = start_runtime(&plan).unwrap();
+        let host_process = local_host_processes()
+            .get(&runtime.runtime_id)
+            .unwrap()
+            .clone();
+        let child_pid: u32 = fs::read_to_string(root.join("child.pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let child = LocalHostProcess::new(child_pid, SystemTime::now());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        freeze_owned_process(&host_process, deadline).unwrap();
+        freeze_owned_process(&child, deadline).unwrap();
+        let mut departed = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let departed_pid = departed.id();
+        departed.wait().unwrap();
+        let departed = LocalHostProcess::new(departed_pid, SystemTime::now());
+        frozen_process_trees().insert(
+            runtime.runtime_id.clone(),
+            Arc::new(Mutex::new(FrozenProcessTree {
+                pending: vec![departed.clone()],
+                processes: vec![host_process.clone(), child.clone(), departed],
+                lost_parent: false,
+            })),
+        );
+        let outcome = collect_frozen_host_with(&runtime, &host_process, |_| unreachable!());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !(owned_process_has_exited(&host_process) && owned_process_has_exited(&child))
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let survivors_exited =
+            owned_process_has_exited(&host_process) && owned_process_has_exited(&child);
+        let retained = frozen_tree_is_pending(&runtime.runtime_id);
+        // Always release the real fixture processes, including on the red run.
+        signal_owned_process(&child).unwrap();
+        signal_owned_process(&host_process).unwrap();
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        host.lock().unwrap().child.wait().unwrap();
+        frozen_process_trees().remove(&runtime.runtime_id);
+        stop_runtime(&plan, &runtime).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            matches!(outcome, Err(FabricError::AdapterLifecycleOperation {code, ..}) if code == "cleanup_unconfirmed")
+        );
+        assert!(retained);
+        assert!(
+            survivors_exited,
+            "known frozen work must not survive lost-parent cleanup"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_child_listing_retains_a_retryable_frozen_parent() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let process = local_host_processes()
+            .get(&runtime.runtime_id)
+            .unwrap()
+            .clone();
+        let failed = collect_frozen_host_with(&runtime, &process, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        let retained = frozen_process_trees().contains_key(&runtime.runtime_id);
+        stop_runtime(&plan, &runtime).expect("retry with readable process evidence");
+        assert!(failed.is_err());
+        assert!(retained);
+        assert!(!local_hosts().contains_key(&runtime.runtime_id));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unconfirmed_timeout_cleanup_retains_service_membership() {
+        let (root, plan) = local_host_plan("success");
+        let service = prepare_service(&plan).unwrap();
+        let runtime = start_runtime_with_service(&plan, &service).unwrap();
+        let host = local_hosts().remove(&runtime.runtime_id).unwrap();
+        let stopped = stop_runtime(&plan, &runtime);
+        let retained = local_services()
+            .get(&service.service_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .active_runtime_ids
+            .contains(&runtime.runtime_id);
+        local_hosts().insert(runtime.runtime_id.clone(), host);
+        stop_runtime(&plan, &runtime).unwrap();
+        release_service(&plan, &service).unwrap();
+        assert!(
+            matches!(stopped, Err(FabricError::AdapterLifecycleOperation { code, .. })
+            if code == "cleanup_unconfirmed")
+        );
+        assert!(retained);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_shot_cleanup_failures_keep_a_safe_retry_handle() {
+        use std::os::unix::fs::PermissionsExt;
+        for (mode, storage_fails) in [
+            ("cleanup_failure", true),
+            ("invoke_failure_cleanup_failure", true),
+            ("cleanup_failure", false),
+            ("invoke_failure_cleanup_failure", false),
+        ] {
+            let (root, plan) = local_host_plan(mode);
+            if storage_fails {
+                fs::write(root.join("fail-result-storage"), "").unwrap();
+            }
+            let request = RunRequest::text("TEST_ONLY_PRIVATE_RESULT");
+            let error = run_plan(&plan, request.clone())
+                .expect_err("unconfirmed cleanup must retain a retry handle");
+            let debug = format!("{error:?}");
+            let FabricError::RuntimeCleanupPending(pending) = error else {
+                panic!("expected retained one-shot cleanup context");
+            };
+            assert_eq!(pending.result().is_some(), mode == "cleanup_failure");
+            let runtime = pending.runtime();
+            let directory = local_host_directory(&runtime.runtime_id).unwrap();
+            fs::remove_file(&directory).unwrap();
+            fs::create_dir_all(&directory).unwrap();
+            stop_runtime(&plan, runtime).expect("retry cleanup with the original handle");
+            assert!(!local_hosts().contains_key(&runtime.runtime_id));
+            assert!(!debug.contains("TEST_ONLY_PRIVATE_RESULT"));
+            assert!(!debug.contains(&runtime.runtime_binding));
+            if storage_fails {
+                assert!(
+                    matches!(pending.cause(), FabricError::AdapterLifecycleOperation { code, .. } if code == "result_storage_failed")
+                );
+                fs::set_permissions(
+                    root.join("artifacts/.fabric"),
+                    fs::Permissions::from_mode(0o700),
+                )
+                .unwrap();
+            }
+            let saved = invocation_result(
+                &root.join("artifacts"),
+                &plan.agent_name,
+                &runtime.runtime_id,
+                &request.request_id,
+            )
+            .unwrap();
+            assert_eq!(
+                saved.is_some(),
+                !storage_fails,
+                "publish only finalized results"
+            );
+            if !storage_fails && let Some(result) = pending.result() {
+                assert_eq!(saved.as_ref().unwrap(), result);
+                assert_eq!(result.status, RunStatus::Failed);
+                assert_eq!(result.error.as_ref().unwrap().code, "cleanup_unconfirmed");
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_shot_cleanup_failure_rechecks_response_budget() {
+        const BUDGET: u32 = 64 * 1024;
+        let (root, mut plan) = local_host_plan("cleanup_failure");
+        plan.config.runtime.response_limits = Some(crate::ResponseLimits {
+            max_response_bytes: BUDGET,
+            ..Default::default()
+        });
+        let retry_cleanup = |runtime: &RuntimeHandle| {
+            let directory = local_host_directory(&runtime.runtime_id).unwrap();
+            fs::remove_file(&directory).unwrap();
+            fs::create_dir_all(&directory).unwrap();
+            stop_runtime(&plan, runtime).expect("retain the original cleanup handle");
+            assert!(!local_hosts().contains_key(&runtime.runtime_id));
+        };
+
+        let error = run_plan(&plan, RunRequest::text("x")).unwrap_err();
+        let FabricError::RuntimeCleanupPending(pending) = error else {
+            panic!("expected retained cleanup context");
+        };
+        let mut baseline = pending.result().unwrap().clone();
+        baseline.status = RunStatus::Succeeded;
+        baseline.error = None;
+        let baseline_bytes = serde_json::to_vec(&baseline).unwrap().len();
+        retry_cleanup(pending.runtime());
+
+        let input_bytes = BUDGET as usize - baseline_bytes - 96 + 1;
+        let request = RunRequest::text("x".repeat(input_bytes));
+        let error = run_plan(&plan, request.clone()).unwrap_err();
+        let FabricError::RuntimeCleanupPending(pending) = error else {
+            panic!("expected retained cleanup context");
+        };
+        let result = pending.result().unwrap().clone();
+        let original_cause = matches!(
+            pending.cause(),
+            FabricError::AdapterLifecycleOperation { code, .. } if code == "cleanup_unconfirmed"
+        );
+        let saved = invocation_result(
+            &root.join("artifacts"),
+            &plan.agent_name,
+            &pending.runtime().runtime_id,
+            &request.request_id,
+        );
+        retry_cleanup(pending.runtime());
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(original_cause);
+        assert_eq!(result.status, RunStatus::Failed);
+        assert_eq!(
+            result.error.as_ref().unwrap().code,
+            "response_limit_exceeded"
+        );
+        assert!(
+            result.error.as_ref().unwrap().metadata["observed"]
+                .as_u64()
+                .unwrap()
+                > u64::from(BUDGET)
+        );
+        assert!(serde_json::to_vec(&result).unwrap().len() <= BUDGET as usize);
+        assert_eq!(saved.unwrap().as_ref(), Some(&result));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn freezing_an_owned_process_prevents_new_child_creation() {
+        let (root, _) = local_host_plan("success");
+        let ready = root.join("ready-to-fork");
+        let release = root.join("release-fork");
+        let marker = root.join("forked");
+        let script = format!(
+            "import pathlib, subprocess, sys, time\n\
+             ready=pathlib.Path({})\n\
+             release=pathlib.Path({})\n\
+             marker=pathlib.Path({})\n\
+             ready.touch()\n\
+             while not release.exists(): time.sleep(0.01)\n\
+             subprocess.Popen([sys.executable,'-c','import time; time.sleep(1)'])\n\
+             marker.touch()\n\
+             time.sleep(1)\n",
+            serde_json::to_string(&ready).unwrap(),
+            serde_json::to_string(&release).unwrap(),
+            serde_json::to_string(&marker).unwrap(),
+        );
+        let mut child = Command::new(DEFAULT_PYTHON)
+            .args(["-c", &script])
+            .spawn()
+            .unwrap();
+        // Match a started adapter: wait until the interpreter has finished
+        // launching before exercising suspension of active application work.
+        let deadline = Instant::now() + LOCAL_HOST_STOP_TIMEOUT;
+        while !ready.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let started = ready.exists();
+        let process = LocalHostProcess::new(child.id(), SystemTime::now());
+        let frozen = freeze_owned_process(&process, Instant::now() + Duration::from_secs(3));
+        let stopped = process.is_stopped();
+        fs::write(&release, "").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let forked = marker.exists();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(started, "child must initialize before freezing");
+        frozen.unwrap();
+        assert_eq!(stopped, Some(true));
+        assert!(!forked);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_capture_rejects_a_missing_job() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        let capture = WindowsHostControl::capture(&host.lock().unwrap().child, None);
+        stop_runtime(&plan, &runtime).unwrap();
+        assert!(capture.is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_closure_terminates_its_processes() {
+        use std::os::windows::process::CommandExt;
+        let mut child = Command::new(DEFAULT_PYTHON)
+            .args(["-c", "import time; time.sleep(30)"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        let job = host_job(&child).unwrap();
+        resume_host(child.id()).unwrap();
+        drop(job);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let terminated = child.try_wait().unwrap().is_some();
+        if !terminated {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(
+            terminated,
+            "closing the last job owner must terminate the owned tree"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_busy_stop_retains_ownership_without_a_job() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let control = windows_host_controls()
+            .get(&runtime.runtime_id)
+            .unwrap()
+            .clone();
+        let process_only = Arc::new(WindowsHostControl {
+            process: control.process.try_clone().unwrap(),
+            job: None,
+        });
+        windows_host_controls().insert(runtime.runtime_id.clone(), process_only.clone());
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        let guard = host.lock().unwrap();
+        let stopped = stop_runtime(&plan, &runtime);
+        drop(guard);
+        let retained = windows_host_controls().contains_key(&runtime.runtime_id);
+        let still_running = process_only.has_exited();
+        windows_host_controls().insert(runtime.runtime_id.clone(), control);
+        stop_runtime(&plan, &runtime).unwrap();
+        assert!(
+            matches!(stopped, Err(FabricError::AdapterLifecycleOperation { code, .. })
+            if code == "cleanup_unconfirmed")
+        );
+        assert!(retained);
+        assert_eq!(still_running, Some(false));
+        assert_eq!(process_only.cleanup_confirmed(), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stop_confirms_the_job_after_the_host_exits() {
+        let (root, plan) = local_host_plan("child_after_start");
+        let runtime = start_runtime(&plan).unwrap();
+        let control = windows_host_controls()
+            .get(&runtime.runtime_id)
+            .unwrap()
+            .clone();
+        assert_eq!(control.has_exited(), Some(false));
+        {
+            let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+            let mut host = host.lock().unwrap();
+            host.child.kill().unwrap();
+            host.child.wait().unwrap();
+        }
+        assert_eq!(control.has_exited(), Some(true));
+        assert_eq!(control.cleanup_confirmed(), Some(false));
+        stop_runtime(&plan, &runtime).expect("stop children after the host already exited");
+        assert_eq!(control.cleanup_confirmed(), Some(true));
+        assert!(!windows_host_controls().contains_key(&runtime.runtime_id));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn requested_busy_stop_is_interrupted_instead_of_crashed() {
+        let (root, plan) = local_host_plan("invoke_timeout");
+        let runtime = start_runtime(&plan).unwrap();
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        let stderr = host.lock().unwrap().stderr_path.clone();
+        let invocation_plan = plan.clone();
+        let invocation_runtime = runtime.clone();
+        let invocation = thread::spawn(move || {
+            invoke_runtime(
+                &invocation_plan,
+                &invocation_runtime,
+                RunRequest::text("wait"),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(&stderr)
+            .unwrap()
+            .contains("invoke accepted")
+        {
+            assert!(Instant::now() < deadline, "invocation did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let events = stop_runtime(&plan, &runtime).unwrap();
+        let error = invocation.join().unwrap().unwrap_err();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            matches!(error, FabricError::AdapterLifecycleOperation {code, ..} if code == "interrupted")
+        );
+        assert_eq!(events[0].metadata["host_crashed"], false);
+        assert_eq!(events[0].metadata["code"], "interrupted");
+    }
+
+    #[test]
+    fn busy_stop_interrupts_the_owned_host_without_the_invocation_lock() {
+        let (root, plan) = local_host_plan("child_after_start");
+        let runtime = start_runtime(&plan).unwrap();
+        let child_pid: u32 = fs::read_to_string(root.join("child.pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        #[cfg(unix)]
+        let child = LocalHostProcess::new(child_pid, SystemTime::now());
+        #[cfg(windows)]
+        let child = {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            // SAFETY: OpenProcess returns a new owned handle with synchronization access.
+            let raw = unsafe {
+                windows_sys::Win32::System::Threading::OpenProcess(0x0010_0000, 0, child_pid)
+            };
+            assert!(!raw.is_null());
+            unsafe { OwnedHandle::from_raw_handle(raw) }
+        };
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        let guard = host.lock().unwrap();
+        let interrupted = interrupt_local_host(&runtime);
+        drop(guard);
+        let stopped = stop_runtime(&plan, &runtime);
+        interrupted.expect("interrupt without taking the busy host lock");
+        stopped.expect("confirm cleanup after interruption");
+        #[cfg(unix)]
+        assert!(owned_process_has_exited(&child));
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the captured child handle remains owned until this assertion completes.
+            assert_eq!(
+                unsafe {
+                    windows_sys::Win32::System::Threading::WaitForSingleObject(
+                        child.as_raw_handle(),
+                        1000,
+                    )
+                },
+                windows_sys::Win32::Foundation::WAIT_OBJECT_0
+            );
+        }
+        assert!(!local_hosts().contains_key(&runtime.runtime_id));
+        assert!(local_host_has_exited(&runtime.runtime_id).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_retries_can_confirm_a_child_that_exited_before_identity_capture() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let gone = LocalHostProcess::new(pid, SystemTime::now());
+        assert!(!gone.is_current());
+        local_hosts()
+            .get(&runtime.runtime_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .pending_stop
+            .push(gone);
+        stop_runtime(&plan, &runtime)
+            .expect("a confirmed-gone child cannot permanently block cleanup");
+        assert!(!local_hosts().contains_key(&runtime.runtime_id));
+        assert!(local_host_has_exited(&runtime.runtime_id).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_host_stop_timeout_is_scoped_to_the_descriptor() {
+        let (root, mut plan) = local_host_plan("success");
+        assert_eq!(
+            local_host_stop_timeout(&plan).unwrap(),
+            Duration::from_secs(10)
+        );
+        plan.adapter_descriptor
+            .as_mut()
+            .unwrap()
+            .descriptor
+            .runner
+            .insert("stop_timeout_seconds".to_string(), serde_json::json!(30));
+        assert_eq!(
+            local_host_stop_timeout(&plan).unwrap(),
+            Duration::from_secs(30)
+        );
+        plan.adapter_descriptor
+            .as_mut()
+            .unwrap()
+            .descriptor
+            .runner
+            .remove("stop_timeout_seconds");
+        assert_eq!(
+            local_host_stop_timeout(&plan).unwrap(),
+            Duration::from_secs(10)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_host_rejects_invalid_descriptor_stop_timeouts() {
+        let (root, mut plan) = local_host_plan("success");
+        for value in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(301),
+            serde_json::json!(1.5),
+            serde_json::json!("30"),
+        ] {
+            plan.adapter_descriptor
+                .as_mut()
+                .unwrap()
+                .descriptor
+                .runner
+                .insert("stop_timeout_seconds".to_string(), value);
+            assert!(local_host_stop_timeout(&plan).is_err());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn completed_invocation_persists_the_full_result() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).expect("start");
+        let result = invoke_runtime(&plan, &runtime, RunRequest::text("hello")).expect("invoke");
+        let path =
+            PathBuf::from(result.metadata["fabric_home"].as_str().unwrap()).join("run-result.json");
+        let saved: RunResult =
+            serde_json::from_slice(&fs::read(path).expect("saved result")).expect("valid result");
+        assert_eq!(saved, result);
+        stop_runtime(&plan, &runtime).expect("stop");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_overrides_do_not_reserve_a_request() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let mut request = RunRequest::text("hello");
+        request.request_id = "validation-retry".into();
+        request.overrides = Some(serde_json::json!([]));
+        assert!(invoke_runtime(&plan, &runtime, request.clone()).is_err());
+        request.overrides = None;
+        let retried = invoke_runtime(&plan, &runtime, request);
+        stop_runtime(&plan, &runtime).unwrap();
+        assert_eq!(retried.unwrap().output["invocation_count"], 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pre_dispatch_host_failure_does_not_block_a_corrected_retry() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let host = local_hosts().remove(&runtime.runtime_id).unwrap();
+        let mut request = RunRequest::text("original");
+        request.request_id = "not-dispatched".into();
+        let rejected = invoke_runtime(&plan, &runtime, request.clone());
+        local_hosts().insert(runtime.runtime_id.clone(), host);
+        assert!(rejected.is_err());
+        request.input = serde_json::json!("corrected");
+        let retried = invoke_runtime(&plan, &runtime, request);
+        stop_runtime(&plan, &runtime).unwrap();
+        assert_eq!(retried.unwrap().output["invocation_count"], 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_request_ids_are_rejected_before_invocation() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        for id in ["", " ", "\t\n", "request\0id"] {
+            let mut request = RunRequest::text("hello");
+            request.request_id = id.into();
+            assert!(matches!(invoke_runtime(&plan, &runtime, request),
+                Err(FabricError::InvalidConfig { field, .. }) if field == "request_id"));
+            assert!(matches!(
+                invocation_result(&root.join("artifacts"), &runtime.agent_name, &runtime.runtime_id, id),
+                Err(FabricError::AdapterLifecycleOperation { code, .. }) if code == "invalid_result_target"
+            ));
+        }
+        let result = invoke_runtime(&plan, &runtime, RunRequest::text("valid")).unwrap();
+        stop_runtime(&plan, &runtime).unwrap();
+        assert_eq!(result.output["invocation_count"], 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_request_identity_is_known_before_invocation() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let request = RunRequest::default();
+        let request_id = request.request_id.clone();
+        let result = invoke_runtime(&plan, &runtime, request).unwrap();
+        stop_runtime(&plan, &runtime).unwrap();
+        assert!(!request_id.is_empty());
+        assert_eq!(result.request_id, request_id);
+        assert_eq!(
+            invocation_result(
+                &root.join("artifacts"),
+                &result.agent_name,
+                &runtime.runtime_id,
+                &request_id
+            )
+            .unwrap(),
+            Some(result)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn one_shot_result_is_unavailable_until_cleanup_is_finalized() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let request = RunRequest::text("hello");
+        begin_run_result(&plan, &runtime, &request).unwrap();
+        let mut result = invoke_runtime(&plan, &runtime, request.clone()).unwrap();
+        assert!(
+            invocation_result(
+                &root.join("artifacts"),
+                &result.agent_name,
+                &runtime.runtime_id,
+                &request.request_id
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            matches!(invoke_runtime(&plan, &runtime, request), Err(FabricError::AdapterLifecycleOperation {code, ..}) if code == "invocation_pending")
+        );
+        result.events.extend(stop_runtime(&plan, &runtime).unwrap());
+        save_run_result(&plan, &runtime, &result).unwrap();
+        assert_eq!(
+            invocation_result(
+                &root.join("artifacts"),
+                &result.agent_name,
+                &runtime.runtime_id,
+                &result.request_id
+            )
+            .unwrap(),
+            Some(result)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_final_save_cannot_replay_a_pre_cleanup_success() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let request = RunRequest::text("hello");
+        begin_run_result(&plan, &runtime, &request).unwrap();
+        let mut result = invoke_runtime(&plan, &runtime, request.clone()).unwrap();
+        stop_runtime(&plan, &runtime).unwrap();
+        result.status = RunStatus::Failed;
+        result.output = Value::String("x".repeat(4 * 1024 * 1024));
+        assert!(save_run_result(&plan, &runtime, &result).is_err());
+        assert!(
+            invocation_result(
+                &root.join("artifacts"),
+                &result.agent_name,
+                &runtime.runtime_id,
+                &result.request_id
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            matches!(invoke_runtime(&plan, &runtime, request), Err(FabricError::AdapterLifecycleOperation {code, ..}) if code == "invocation_pending")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_artifact_storage_requires_a_protected_user_home() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let home = std::env::temp_dir().join(new_id("fabric-private-home-test"));
+        fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+        // SAFETY: geteuid has no preconditions or side effects.
+        let uid = unsafe { libc::geteuid() };
+        let root = default_artifact_root_for_user(&home, uid).unwrap();
+        assert!(root.starts_with(fs::canonicalize(&home).unwrap()));
+        assert!(default_artifact_root_for_user(&home, uid.wrapping_add(1)).is_err());
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
+        let unsafe_home = default_artifact_root_for_user(&home, uid);
+        fs::remove_dir_all(home).unwrap();
+        let fallback = unsafe_home.expect("shared home uses private temporary storage");
+        assert_eq!(
+            fallback,
+            fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!("nemo-fabric-{uid}-private"))
+        );
+        assert_eq!(
+            fs::metadata(&fallback).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_storage_resolves_symlinked_parent() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(new_id("fabric-temporary-alias-test"));
+        fs::create_dir(&base).unwrap();
+        let base = fs::canonicalize(base).unwrap();
+        let temporary = base.join("real");
+        fs::create_dir(&temporary).unwrap();
+        let alias = base.join("alias");
+        symlink(&temporary, &alias).unwrap();
+        // SAFETY: geteuid has no preconditions or side effects.
+        let uid = unsafe { libc::geteuid() };
+        let selected = temporary_artifact_root_for_user(&alias, uid);
+        let expected = temporary.join(format!("nemo-fabric-{uid}-private"));
+        let mode = fs::metadata(&expected).map(|metadata| metadata.permissions().mode() & 0o777);
+        fs::remove_dir_all(base).unwrap();
+        assert_eq!(selected.unwrap(), expected);
+        assert_eq!(mode.unwrap(), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_storage_falls_back_for_unsafe_cache_ancestry() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions or side effects.
+        let uid = unsafe { libc::geteuid() };
+        let expected = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("nemo-fabric-{uid}-private"));
+        for (unsafe_parent, mode) in [(false, 0o775), (false, 0o777), (true, 0o775)] {
+            let base = std::env::temp_dir().join(new_id("fabric-unsafe-cache-test"));
+            fs::create_dir(&base).unwrap();
+            let base = fs::canonicalize(base).unwrap();
+            let home = base.join("home");
+            fs::create_dir(&home).unwrap();
+            let cache = home.join(".cache");
+            fs::create_dir(&cache).unwrap();
+            let unsafe_directory = if unsafe_parent { &base } else { &cache };
+            fs::set_permissions(unsafe_directory, fs::Permissions::from_mode(mode)).unwrap();
+            let selected = default_artifact_root_for_user(&home, uid);
+            let remaining_mode =
+                fs::metadata(unsafe_directory).unwrap().permissions().mode() & 0o777;
+            fs::remove_dir_all(base).unwrap();
+            assert_eq!(selected.unwrap(), expected);
+            assert_eq!(
+                remaining_mode, mode,
+                "leave caller directory permissions unchanged"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_storage_rejects_unsafe_precreated_namespaces() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temporary = std::env::temp_dir().join(new_id("fabric-fallback-test"));
+        fs::create_dir(&temporary).unwrap();
+        // SAFETY: geteuid has no preconditions or side effects.
+        let uid = unsafe { libc::geteuid() };
+        let root = temporary.join(format!("nemo-fabric-{uid}-private"));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(temporary_artifact_root_for_user(&temporary, uid).is_err());
+        fs::remove_dir(&root).unwrap();
+        symlink(&temporary, &root).unwrap();
+        assert!(temporary_artifact_root_for_user(&temporary, uid).is_err());
+        fs::remove_file(&root).unwrap();
+        fs::remove_dir(&temporary).unwrap();
+    }
+
+    #[test]
+    fn result_lookup_preserves_rejection_codes_without_uncertain_effects() {
+        for (effects, expected) in [("none", "wrong_agent"), ("unknown", "invalid_response")] {
+            let response = serde_json::from_value(serde_json::json!({
+                "status": "rejected", "error": {"code": "wrong_agent", "stage": "result", "effects": effects}
+            })).unwrap();
+            assert!(
+                matches!(result_lookup_response(response), Err(FabricError::EnvironmentProviderOperation {operation, code, ..}) if operation == "invocation_result" && code == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn dispatched_failures_have_terminal_results_without_reexecution() {
+        for (mode, expected) in [
+            ("invoke_timeout", "host_timeout"),
+            ("invoke_crash", "host_crashed"),
+            ("blank_error_code", "invalid_agent_run_result"),
+            ("invoke_failure", "invocation_failed"),
+        ] {
+            let (root, plan) = local_host_plan(mode);
+            let runtime = start_runtime(&plan).unwrap();
+            let request = RunRequest::text("hello");
+            let error = run_local_host_adapter_with_timeout(
+                &plan,
+                &runtime,
+                request.clone(),
+                Duration::from_millis(100),
+            )
+            .unwrap_err();
+            assert!(!error.to_string().is_empty());
+            let saved = invocation_result(
+                &root.join("artifacts"),
+                &runtime.agent_name,
+                &runtime.runtime_id,
+                &request.request_id,
+            )
+            .unwrap();
+            stop_runtime(&plan, &runtime).unwrap();
+            let saved = saved.expect("dispatched failure has a terminal result");
+            assert_eq!(saved.status, RunStatus::Failed);
+            assert!(saved.output.is_null());
+            assert_eq!(saved.error.as_ref().unwrap().code, expected);
+            assert!(!saved.error.as_ref().unwrap().retryable);
+            assert_eq!(saved.error.as_ref().unwrap().metadata["effects"], "unknown");
+            if expected == "host_timeout" {
+                let metadata = &saved.error.as_ref().unwrap().metadata;
+                assert_eq!(metadata["owner"], "fabric_runtime");
+                assert_eq!(metadata["timeout_seconds"], 0.1);
+                assert_eq!(metadata["cause_code"], "host_timeout");
+            }
+            assert_eq!(invoke_runtime(&plan, &runtime, request).unwrap(), saved);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn one_shot_dispatched_failure_is_finalized_after_cleanup() {
+        let (root, plan) = local_host_plan("blank_error_code");
+        let request = RunRequest::text("hello");
+        run_plan(&plan, request.clone()).unwrap_err();
+        let runtimes = fs::read_dir(root.join("artifacts/.fabric")).unwrap();
+        let runtime = runtimes
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .find(|name| name.starts_with("runtime-"))
+            .unwrap();
+        let saved = invocation_result(
+            &root.join("artifacts"),
+            &plan.agent_name,
+            &runtime,
+            &request.request_id,
+        )
+        .unwrap()
+        .expect("one-shot failure must be retrievable");
+        assert_eq!(saved.status, RunStatus::Failed);
+        assert!(
+            saved
+                .events
+                .iter()
+                .any(|event| event.kind == "runtime_stop")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn one_shot_lookup_returns_the_final_result_after_stop() {
+        for mode in ["success", "stop_failure"] {
+            let (root, plan) = local_host_plan(mode);
+            let result = run_plan(&plan, RunRequest::text("hello")).unwrap();
+            let saved = invocation_result(
+                &root.join("artifacts"),
+                &result.agent_name,
+                &result.runtime_id,
+                &result.request_id,
+            )
+            .unwrap();
+            assert_eq!(saved, Some(result));
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn final_result_save_requires_original_runtime_and_reserved_identity() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let result = invoke_runtime(&plan, &runtime, RunRequest::text("hello")).unwrap();
+        stop_runtime(&plan, &runtime).unwrap();
+        let mut wrong_runtime = runtime.clone();
+        wrong_runtime.runtime_binding = "wrong-binding".into();
+        assert!(save_run_result(&plan, &wrong_runtime, &result).is_err());
+        for field in ["agent", "runtime", "request", "invocation"] {
+            let mut wrong_result = result.clone();
+            match field {
+                "agent" => wrong_result.agent_name.push_str("-other"),
+                "runtime" => wrong_result.runtime_id.push_str("-other"),
+                "request" => wrong_result.request_id.push_str("-other"),
+                _ => wrong_result.invocation_id = "../../escape".into(),
+            }
+            assert!(save_run_result(&plan, &runtime, &wrong_result).is_err());
+        }
+        assert_eq!(
+            invocation_result(
+                &root.join("artifacts"),
+                &result.agent_name,
+                &result.runtime_id,
+                &result.request_id
+            )
+            .unwrap(),
+            Some(result)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn oversized_results_do_not_replace_a_readable_saved_result() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let result = invoke_runtime(&plan, &runtime, RunRequest::text("hello")).unwrap();
+        let mut oversized = result.clone();
+        oversized.output = Value::String("x".repeat(4 * 1024 * 1024));
+        let saved = results::save(&root.join("artifacts"), &oversized, None);
+        stop_runtime(&plan, &runtime).unwrap();
+        assert!(saved.is_err());
+        assert_eq!(
+            invocation_result(
+                &root.join("artifacts"),
+                &result.agent_name,
+                &result.runtime_id,
+                &result.request_id,
+            )
+            .unwrap(),
+            Some(result)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn buffered_results_cannot_satisfy_a_stream_request() {
+        let (root, mut plan) = local_host_plan("success");
+        plan.capabilities.streaming = true;
+        plan.adapter_descriptor
+            .as_mut()
+            .unwrap()
+            .descriptor
+            .capabilities
+            .streaming = true;
+        let runtime = start_runtime(&plan).unwrap();
+        let request = RunRequest::text("hello");
+        let result = invoke_runtime(&plan, &runtime, request.clone()).unwrap();
+        let streamed = invoke_openai_stream(
+            &plan,
+            &runtime,
+            request,
+            OpenAiStreamTransport {
+                port: 1,
+                token: "test-stream-token".into(),
+            },
+        );
+        stop_runtime(&plan, &runtime).unwrap();
+        assert!(
+            matches!(streamed, Err(FabricError::AdapterLifecycleOperation { code, .. })
+            if code == "request_conflict")
+        );
+        assert_eq!(
+            invocation_result(
+                &root.join("artifacts"),
+                &result.agent_name,
+                &result.runtime_id,
+                &result.request_id,
+            )
+            .unwrap(),
+            Some(result)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_shared_artifact_roots_allow_private_results() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for mode in [0o775, 0o777] {
+            let (root, plan) = local_host_plan("success");
+            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+            let artifacts = root.join("artifacts");
+            fs::create_dir_all(&artifacts).unwrap();
+            fs::set_permissions(&artifacts, fs::Permissions::from_mode(mode)).unwrap();
+            let runtime = start_runtime(&plan).unwrap();
+            let result = invoke_runtime(&plan, &runtime, RunRequest::text("hello")).unwrap();
+            stop_runtime(&plan, &runtime).unwrap();
+            assert_eq!(
+                invocation_result(
+                    &artifacts,
+                    &result.agent_name,
+                    &runtime.runtime_id,
+                    &result.request_id
+                )
+                .unwrap(),
+                Some(result)
+            );
+            assert_eq!(
+                fs::metadata(artifacts.join(".fabric")).unwrap().mode() & 0o777,
+                0o700
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_lookup_rejects_an_unsafe_existing_namespace() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let result = invoke_runtime(&plan, &runtime, RunRequest::text("hello")).unwrap();
+        let namespace = root.join("artifacts/.fabric");
+        fs::set_permissions(&namespace, fs::Permissions::from_mode(0o777)).unwrap();
+        let lookup = invocation_result(
+            &root.join("artifacts"),
+            &result.agent_name,
+            &result.runtime_id,
+            &result.request_id,
+        );
+        fs::set_permissions(&namespace, fs::Permissions::from_mode(0o700)).unwrap();
+        stop_runtime(&plan, &runtime).unwrap();
+        assert!(lookup.is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn result_lookup_and_duplicate_request_preserve_one_invocation() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).expect("start");
+        let mut request = RunRequest::text("hello");
+        request.request_id = "same-request".into();
+        let first = invoke_runtime(&plan, &runtime, request.clone()).expect("invoke");
+        let second = invoke_runtime(&plan, &runtime, request.clone()).expect("retry");
+        assert_eq!(first, second);
+        let artifacts = root.join("artifacts");
+        assert_eq!(
+            invocation_result(
+                &artifacts,
+                &plan.agent_name,
+                &runtime.runtime_id,
+                "same-request"
+            )
+            .unwrap(),
+            Some(first.clone())
+        );
+        request.input = serde_json::json!("different input");
+        assert!(invoke_runtime(&plan, &runtime, request).is_err());
+        stop_runtime(&plan, &runtime).expect("stop");
+        assert_eq!(
+            invocation_result(
+                &artifacts,
+                &plan.agent_name,
+                &runtime.runtime_id,
+                "same-request"
+            )
+            .unwrap(),
+            Some(first)
+        );
+        assert!(
+            invocation_result(
+                &artifacts,
+                "wrong-agent",
+                &runtime.runtime_id,
+                "same-request"
+            )
+            .is_err()
+        );
+        assert!(
+            invocation_result(&artifacts, &plan.agent_name, "../../escape", "same-request")
+                .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_lookup_rejects_symlinked_result_files() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).expect("start");
+        let mut request = RunRequest::text("hello");
+        request.request_id = "private-request".into();
+        let result = invoke_runtime(&plan, &runtime, request).expect("invoke");
+        let path =
+            PathBuf::from(result.metadata["fabric_home"].as_str().unwrap()).join("run-result.json");
+        let outside = root.join("outside-result.json");
+        fs::rename(&path, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert!(
+            invocation_result(
+                &root.join("artifacts"),
+                &plan.agent_name,
+                &runtime.runtime_id,
+                "private-request"
+            )
+            .is_err()
+        );
+        stop_runtime(&plan, &runtime).expect("stop");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn duplicate_pending_request_is_not_submitted_again() {
+        let (root, plan) = local_host_plan("invoke_timeout");
+        let runtime = start_runtime(&plan).unwrap();
+        let stderr = local_hosts()
+            .get(&runtime.runtime_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .stderr_path
+            .clone();
+        let mut request = RunRequest::text("slow");
+        request.request_id = "pending-request".into();
+        let worker_plan = plan.clone();
+        let worker_runtime = runtime.clone();
+        let worker_request = request.clone();
+        let worker = thread::spawn(move || {
+            run_local_host_adapter_with_timeout(
+                &worker_plan,
+                &worker_runtime,
+                worker_request,
+                Duration::from_millis(500),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !fs::read_to_string(&stderr)
+            .unwrap()
+            .contains("invoke accepted without response")
+        {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let error =
+            invoke_runtime(&plan, &runtime, request).expect_err("pending request must not replay");
+        assert!(
+            matches!(error, FabricError::AdapterLifecycleOperation { code, .. } if code == "invocation_pending")
+        );
+        worker
+            .join()
+            .unwrap()
+            .expect_err("original invocation times out");
+        let terminal = invocation_result(
+            &root.join("artifacts"),
+            &plan.agent_name,
+            &runtime.runtime_id,
+            "pending-request",
+        )
+        .unwrap()
+        .expect("timed-out invocation has a terminal result");
+        assert_eq!(terminal.error.unwrap().code, "host_timeout");
+        stop_runtime(&plan, &runtime).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4819,6 +7955,831 @@ for line in sys.stdin:
         let _ = fs::remove_dir_all(root);
     }
 
+    fn local_host_plan_keeping_state() -> (PathBuf, RunPlan) {
+        local_host_plan_keeping_state_in("success")
+    }
+
+    fn local_host_plan_keeping_state_in(mode: &str) -> (PathBuf, RunPlan) {
+        let (root, plan) = local_host_plan(mode);
+        let descriptor_path = root.join("adapters/local-host/local-host.fabric-adapter.json");
+        let mut descriptor: Value = serde_json::from_str(
+            &fs::read_to_string(&descriptor_path).expect("read adapter descriptor"),
+        )
+        .expect("parse adapter descriptor");
+        descriptor["config"] = serde_json::json!({"accepts": ["runtime.keep_state"]});
+        fs::write(&descriptor_path, descriptor.to_string()).expect("write adapter descriptor");
+        let mut config = plan.config;
+        config.metadata.name = "assistant".to_string();
+        config.runtime.keep_state = true;
+        let plan = resolve_run_plan_from_config(config, ResolveContext::new(&root))
+            .expect("resolve keep_state plan");
+        (root, plan)
+    }
+
+    fn durable_session_plan(mode: &str) -> (PathBuf, RunPlan) {
+        let (root, plan) = local_host_plan_keeping_state_in(mode);
+        let path = root.join("adapters/local-host/local-host.fabric-adapter.json");
+        let mut descriptor: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        descriptor["capabilities"]["session_resume"] = Value::Bool(true);
+        fs::write(path, descriptor.to_string()).unwrap();
+        let plan = resolve_run_plan_from_config(plan.config, ResolveContext::new(&root)).unwrap();
+        (root, plan)
+    }
+
+    #[test]
+    fn workflow_session_selection_uses_the_resolved_adapter() {
+        let (root, plan) = durable_session_plan("success");
+        let path = root.join("adapters/local-host/local-host.fabric-adapter.json");
+        let mut descriptor: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        descriptor["target_types"] = serde_json::json!(["workflow"]);
+        fs::write(path, descriptor.to_string()).unwrap();
+        fs::write(
+            root.join("adapters/local-host/resume.fabric-target.json"),
+            serde_json::json!({
+                "contract_version": crate::ADAPTER_CONTRACT_VERSION,
+                "id": "test.fabric.resume-workflow",
+                "adapter_id": "acme.fabric.local-host",
+                "type": "workflow",
+                "spec": {"entrypoint": {"kind": "workflow_registry", "ref": "resume"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = plan.config;
+        config.harness = None;
+        config.workflow = Some(
+            serde_json::from_value(serde_json::json!({
+                "target_id": "test.fabric.resume-workflow"
+            }))
+            .unwrap(),
+        );
+        let mut plan = resolve_run_plan_from_config(config, ResolveContext::new(&root)).unwrap();
+        let reference = SessionRef {
+            schema_version: SESSION_REF_SCHEMA_VERSION.into(),
+            adapter_id: "acme.fabric.local-host".into(),
+            session_id: "native-session".into(),
+        };
+        plan.session_ref = Some(reference.clone());
+        assert_eq!(crate::session::selection(&plan).unwrap(), Some(reference));
+        plan.session_ref.as_mut().unwrap().adapter_id = "another.fabric.adapter".into();
+        assert!(matches!(crate::session::selection(&plan),
+            Err(FabricError::Session { code, .. }) if code == "session_adapter_mismatch"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn retained_start_without_selection_can_omit_native_session_identity() {
+        let (root, plan) = durable_session_plan("success");
+        let runtime = start_runtime(&plan).expect("start without a durable session");
+        assert!(runtime.session_ref.is_none());
+        assert!(runtime.recovery_warnings.is_empty());
+        let result = invoke_runtime(&plan, &runtime, RunRequest::text("continue")).unwrap();
+        assert_eq!(result.status, RunStatus::Succeeded);
+        assert!(result.session_ref.is_none());
+        stop_runtime(&plan, &runtime).unwrap();
+        assert!(
+            !root
+                .join("artifacts/.fabric/state/acme.fabric.local-host/.sessions")
+                .exists()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn explicit_session_selection_requires_native_confirmation() {
+        let (root, mut plan) = durable_session_plan("durable_unconfirmed_resume");
+        let runtime = start_runtime(&plan).unwrap();
+        stop_runtime(&plan, &runtime).unwrap();
+        plan.session_ref = runtime.session_ref.clone();
+        assert!(plan.session_ref.is_some());
+        let error = start_runtime(&plan).expect_err("missing native identity");
+        assert!(
+            matches!(error, FabricError::Session { code, .. } if code == "session_resume_unconfirmed")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn changed_native_session_result_invalidates_later_invocations() {
+        let (root, plan) = durable_session_plan("durable_changed_result");
+        let runtime = start_runtime(&plan).unwrap();
+        assert_eq!(
+            runtime.session_ref.as_ref().unwrap().session_id,
+            "native-session"
+        );
+        for _ in 0..2 {
+            let error = invoke_runtime(&plan, &runtime, RunRequest::text("continue")).unwrap_err();
+            assert!(
+                matches!(error, FabricError::Session { code, .. } if code == "session_identity_changed")
+            );
+        }
+        stop_runtime(&plan, &runtime).unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn durable_selection_rejects_forged_capability_before_startup() {
+        let (root, mut plan) = local_host_plan_keeping_state();
+        plan.capabilities.session_resume = true;
+        let error = start_runtime(&plan).unwrap_err();
+        assert!(
+            matches!(error, FabricError::Session { code, .. } if code == "session_resume_unsupported")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_scope_cleanup_retains_unfinished_frozen_discovery() {
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        let scope = host.lock().unwrap().cleanup_scope.clone();
+        PENDING_LOCAL_CLEANUP
+            .lock()
+            .unwrap()
+            .insert(runtime.runtime_id.clone(), scope.clone());
+        let process = local_host_processes()
+            .get(&runtime.runtime_id)
+            .unwrap()
+            .clone();
+        let discovery = collect_frozen_host_with(&runtime, &process, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert!(discovery.is_err());
+        signal_owned_process(&process).unwrap();
+        host.lock().unwrap().child.wait().unwrap();
+        let retry = retry_pending_local_cleanup(&scope, AdapterLifecycleOperation::Start);
+        assert!(
+            matches!(retry, Err(FabricError::AdapterLifecycleOperation {code, ..}) if code == "cleanup_unconfirmed")
+        );
+        assert!(local_hosts().contains_key(&runtime.runtime_id));
+        assert!(
+            PENDING_LOCAL_CLEANUP
+                .lock()
+                .unwrap()
+                .contains_key(&runtime.runtime_id)
+        );
+        // This fixture had no children. Clear only its injected incomplete discovery.
+        frozen_process_trees().remove(&runtime.runtime_id);
+        stop_runtime(&plan, &runtime).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_one_shot_stop_cleanup_is_retried_before_replacement() {
+        for (keep_state, prepare_replacement) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let (root, plan) = if keep_state {
+                local_host_plan_keeping_state()
+            } else {
+                local_host_plan("success")
+            };
+            FAIL_NEXT_HOST_TERMINATION.with(|fail| fail.set(true));
+            let error = run_plan(&plan, RunRequest::text("completed")).unwrap_err();
+            let FabricError::RuntimeCleanupPending(pending) = error else {
+                panic!("expected retained cleanup context")
+            };
+            let result = pending
+                .result()
+                .expect("completed invocation remains available");
+            assert_eq!(result.status, RunStatus::Failed);
+            assert_eq!(result.error.as_ref().unwrap().stage, ErrorStage::Stop);
+            assert_eq!(result.runtime_id, pending.runtime().runtime_id);
+            assert!(
+                matches!(pending.cause(), FabricError::AdapterLifecycleOperation {operation: "stop", code, ..} if code == "cleanup_unconfirmed")
+            );
+            assert!(local_hosts().contains_key(&result.runtime_id));
+
+            FAIL_NEXT_HOST_TERMINATION.with(|fail| fail.set(true));
+            let blocked = if prepare_replacement {
+                prepare_service(&plan).map(|_| ())
+            } else {
+                start_runtime(&plan).map(|_| ())
+            };
+            assert!(
+                matches!(blocked, Err(FabricError::AdapterLifecycleOperation { code, .. }) if code == "cleanup_unconfirmed")
+            );
+            assert!(local_hosts().contains_key(&result.runtime_id));
+            if prepare_replacement {
+                let service = prepare_service(&plan).expect("retry unconfirmed one-shot cleanup");
+                release_service(&plan, &service).unwrap();
+            } else {
+                let runtime = start_runtime(&plan).expect("retry unconfirmed one-shot cleanup");
+                stop_runtime(&plan, &runtime).unwrap();
+            }
+            assert!(!local_hosts().contains_key(&result.runtime_id));
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn workspace_patch_excludes_native_interface_credentials() {
+        for tracked in [false, true] {
+            let (root, plan) = local_host_plan_keeping_state();
+            let runtime = start_runtime(&plan).unwrap();
+            let private = root.join("artifacts/.fabric/hermes/runtimes/example/interfaces");
+            fs::create_dir_all(&private).unwrap();
+            fs::write(private.join("api.token"), "private-interface-fixture").unwrap();
+            fs::write(root.join("notes.txt"), "public workspace note").unwrap();
+            let git = |args: &[&str]| {
+                assert!(
+                    Command::new("git")
+                        .arg("-C")
+                        .arg(&root)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                )
+            };
+            git(&["init", "-q"]);
+            if tracked {
+                git(&["add", "--intent-to-add", "--", "."]);
+            }
+            let destination = root.join("captured");
+            fs::create_dir(&destination).unwrap();
+            let mut manifest = ArtifactManifest {
+                root: Some(root.join("artifacts")),
+                artifacts: Vec::new(),
+            };
+            let mut observed = runtime.clone();
+            observed.environment.workspace = Some(root.clone());
+            collect_workspace_artifacts(&mut manifest, &destination, &observed, &mut Vec::new())
+                .unwrap();
+            let patch = fs::read_to_string(destination.join("workspace.patch")).unwrap();
+            stop_runtime(&plan, &runtime).unwrap();
+            let _ = fs::remove_dir_all(root);
+            assert!(patch.contains("public workspace note"));
+            assert!(!patch.contains("private-interface-fixture"));
+            assert!(!patch.contains("api.token"));
+        }
+    }
+
+    #[test]
+    fn failed_standalone_start_cleanup_is_retried_before_replacement() {
+        for (retained, replace_with_service) in [(false, false), (true, false), (true, true)] {
+            let (root, plan) = if retained {
+                local_host_plan_keeping_state_in("start_failure")
+            } else {
+                local_host_plan("start_failure")
+            };
+            FAIL_NEXT_HOST_TERMINATION.with(|fail| fail.set(true));
+            let error = start_runtime(&plan).unwrap_err();
+            let message = error.to_string();
+            let FabricError::RuntimeCleanupPending(pending) = error else {
+                panic!("expected retained startup cleanup context")
+            };
+            let failed_id = pending.runtime().runtime_id.clone();
+            let diagnostics = match pending.cause() {
+                FabricError::AdapterLifecycleOperation {
+                    code, diagnostics, ..
+                } if code == "cleanup_unconfirmed" => diagnostics.clone(),
+                other => panic!("unexpected startup failure: {other}"),
+            };
+            let diagnostic_path = PathBuf::from(diagnostics);
+            let details = fs::read_to_string(&diagnostic_path).unwrap();
+            assert!(details.contains("fake_start"));
+            assert!(details.contains("start rejected"));
+            assert!(details.contains("start diagnostic"));
+            assert!(!message.contains("start rejected"));
+            assert!(!message.contains("start diagnostic"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&diagnostic_path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            assert!(local_hosts().contains_key(&failed_id));
+            let mut config = plan.config;
+            config.harness.as_mut().unwrap().settings["env"]["FABRIC_FAKE_HOST_MODE"] =
+                serde_json::json!("success");
+            let corrected =
+                resolve_run_plan_from_config(config, ResolveContext::new(&root)).unwrap();
+            if replace_with_service {
+                let service = prepare_service(&corrected)
+                    .expect("service preparation retries failed standalone cleanup");
+                release_service(&corrected, &service).unwrap();
+            } else {
+                let runtime = start_runtime(&corrected)
+                    .expect("replacement retries failed standalone cleanup");
+                stop_runtime(&corrected, &runtime).unwrap();
+            }
+            assert!(!local_hosts().contains_key(&failed_id));
+            assert!(!diagnostic_path.exists());
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn failed_service_connection_cleanup_is_retried_before_connect_or_release() {
+        for reconnect in [false, true] {
+            let (root, plan) = local_host_plan_keeping_state_in("connect_failure_once");
+            let service = prepare_service(&plan).unwrap();
+            FAIL_NEXT_HOST_TERMINATION.with(|fail| fail.set(true));
+            let error = start_runtime_with_service(&plan, &service).unwrap_err();
+            let FabricError::RuntimeCleanupPending(pending) = error else {
+                panic!("expected retained connected startup context")
+            };
+            let failed_id = pending.runtime().runtime_id.clone();
+            let record = local_services().get(&service.service_id).cloned().unwrap();
+            assert!(
+                record
+                    .lock()
+                    .unwrap()
+                    .active_runtime_ids
+                    .contains(&failed_id)
+            );
+            FAIL_NEXT_HOST_TERMINATION.with(|fail| fail.set(true));
+            let blocked = if reconnect {
+                start_runtime_with_service(&plan, &service).map(|_| ())
+            } else {
+                release_service(&plan, &service).map(|_| ())
+            };
+            assert!(
+                matches!(blocked, Err(FabricError::AdapterLifecycleOperation {code, ..}) if code == "cleanup_unconfirmed")
+            );
+            assert!(local_hosts().contains_key(&failed_id));
+            if reconnect {
+                let runtime = start_runtime_with_service(&plan, &service).unwrap();
+                assert!(
+                    !record
+                        .lock()
+                        .unwrap()
+                        .active_runtime_ids
+                        .contains(&failed_id)
+                );
+                stop_runtime(&plan, &runtime).unwrap();
+            }
+            release_service(&plan, &service).unwrap();
+            assert!(!local_hosts().contains_key(&failed_id));
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn keep_state_gives_an_agents_runtimes_one_state_folder_one_at_a_time() {
+        let (root, plan) = local_host_plan_keeping_state();
+        let state_dir = |runtime: &RuntimeHandle| {
+            invoke_runtime(&plan, runtime, RunRequest::text("state"))
+                .expect("invocation")
+                .output["state_dir"]
+                .clone()
+        };
+
+        let first = start_runtime(&plan).expect("start first runtime");
+        let error = start_runtime(&plan).expect_err("a second runtime must not share the folder");
+        assert!(matches!(error, FabricError::StateInUse { .. }), "{error}");
+        let first_dir = state_dir(&first);
+        stop_runtime(&plan, &first).expect("stop first runtime");
+        let second = start_runtime(&plan).expect("start once the first runtime stopped");
+        let second_dir = state_dir(&second);
+        stop_runtime(&plan, &second).expect("stop second runtime");
+
+        let expected = root.join("artifacts/.fabric/state/acme.fabric.local-host/assistant");
+        assert_ne!(first.runtime_id, second.runtime_id);
+        assert_eq!(second_dir, first_dir);
+        let first_dir = first_dir.as_str().expect("state_dir in runtime context");
+        assert!(Path::new(first_dir).is_absolute(), "{first_dir}");
+        assert_eq!(Path::new(first_dir), expected);
+        assert!(expected.is_dir());
+        // The lock sits beside the folder, so an adapter that replaces the
+        // folder can't drop it.
+        assert!(!expected.join(".fabric-state.lock").exists());
+        assert!(expected.with_file_name(".assistant.lock").is_file());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kept_state_remains_locked_by_the_native_host_after_core_drops_its_guard() {
+        let (root, plan) = local_host_plan_keeping_state();
+        let first = start_runtime(&plan).expect("start writer");
+        let host = local_hosts().get(&first.runtime_id).cloned().expect("host");
+        // Simulate loss of the core owner's descriptor while its native writer survives.
+        drop(host.lock().expect("host lock")._state_lock.take());
+        let competing = start_runtime(&plan);
+        if let Ok(runtime) = &competing {
+            stop_runtime(&plan, runtime).expect("clean up unexpected replacement");
+        }
+        stop_runtime(&plan, &first).expect("stop original writer");
+        assert!(matches!(competing, Err(FabricError::StateInUse { .. })));
+        let replacement = start_runtime(&plan).expect("start after native writer exits");
+        stop_runtime(&plan, &replacement).expect("stop replacement");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_patches_leave_out_kept_agent_state_by_literal_path() {
+        for tracked in [false, true] {
+            let root = std::env::temp_dir().join(new_id("fabric-workspace-patch-test"));
+            // A bracket in the folder name must not act as a pathspec pattern,
+            // which would also leave out "artifacts1/.fabric/state".
+            let kept = root.join("artifacts[1]/.fabric/state");
+            let state = kept.join("acme.agent/assistant");
+            fs::create_dir_all(&state).expect("create state folder");
+            fs::write(state.join("state.db"), "private\n").expect("write state file");
+            fs::create_dir_all(root.join("artifacts1/.fabric")).expect("create lookalike folder");
+            fs::write(root.join("artifacts1/.fabric/state"), "workspace\n")
+                .expect("write lookalike");
+            fs::write(root.join("notes.txt"), "note\n").expect("write workspace file");
+            let git = |args: &[&str]| {
+                let status = Command::new("git").arg("-C").arg(&root).args(args).status();
+                assert!(status.expect("run git").success());
+            };
+            git(&["init", "-q"]);
+
+            let patch = if tracked {
+                git(&["add", "--intent-to-add", "--", "."]);
+                tracked_workspace_patch(&root, std::slice::from_ref(&kept)).expect("tracked patch")
+            } else {
+                untracked_workspace_patch(&root, std::slice::from_ref(&kept))
+                    .expect("untracked patch")
+            };
+
+            assert!(patch.contains("notes.txt"), "{patch}");
+            assert!(patch.contains("artifacts1/.fabric/state"), "{patch}");
+            assert!(!patch.contains("state.db"), "{patch}");
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn keep_state_planning_rejects_unaccepting_adapters_and_unsafe_agent_names() {
+        let (root, accepting) = local_host_plan_keeping_state();
+        let (plain_root, plain) = local_host_plan("success");
+        let mut not_accepted = plain.config;
+        not_accepted.runtime.keep_state = true;
+        let mut cases = vec![(&plain_root, not_accepted, "runtime.keep_state")];
+        let mut without_artifacts = accepting.config.clone();
+        without_artifacts.runtime.artifacts = None;
+        cases.push((&root, without_artifacts, "runtime.keep_state"));
+        for name in [
+            "..",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a|b",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a\u{1}b",
+            "name.",
+            "name ",
+            "CON",
+            "nul",
+            "Aux.txt",
+            "COM1",
+            "lpt9",
+            "COM\u{b9}",
+        ] {
+            let mut config = accepting.config.clone();
+            config.metadata.name = name.to_string();
+            cases.push((&root, config, "metadata.name"));
+        }
+
+        for (base_dir, config, field) in cases {
+            let error = resolve_run_plan_from_config(config, ResolveContext::new(base_dir))
+                .expect_err(field);
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(plain_root);
+    }
+
+    #[test]
+    fn keep_state_rejects_a_run_plan_whose_names_leave_the_state_folder() {
+        for (field, value) in [
+            ("agent_name", "../../outside"),
+            ("adapter_id", "../../outside"),
+            ("adapter_id", "/outside"),
+            ("adapter_id", "CON"),
+        ] {
+            let (root, mut plan) = local_host_plan_keeping_state();
+            if field == "agent_name" {
+                plan.agent_name = value.to_string();
+            } else if let Some(adapter) = plan.adapter_descriptor.as_mut() {
+                adapter.descriptor.adapter_id = value.to_string();
+            }
+
+            let error = start_runtime(&plan).expect_err(value);
+            assert!(
+                matches!(&error, FabricError::InvalidConfig { field: name, .. } if name == field),
+                "{field} {value}: {error}"
+            );
+            assert!(!root.join("artifacts/.fabric/outside").exists(), "{value}");
+            assert!(!root.join("artifacts/outside").exists(), "{value}");
+            assert!(!Path::new("/outside").exists(), "{value}");
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn one_folder_name_accepts_names_that_are_folders_on_every_platform() {
+        for name in [
+            "assistant",
+            "my agent",
+            "a.b",
+            ".hidden",
+            "CONSOLE",
+            "COM10",
+        ] {
+            assert!(is_one_folder_name(name), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keep_state_creates_the_state_folder_for_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, plan) = local_host_plan_keeping_state();
+        let state_dir = root.join("artifacts/.fabric/state/acme.fabric.local-host/assistant");
+        let mode = |path: &Path| {
+            fs::metadata(path)
+                .expect("state folder")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        let first = start_runtime(&plan).expect("start runtime");
+        assert_eq!(mode(&state_dir), 0o700);
+        stop_runtime(&plan, &first).expect("stop runtime");
+
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).expect("widen");
+        let second = start_runtime(&plan).expect("start runtime again");
+        assert_eq!(mode(&state_dir), 0o700, "an existing folder is narrowed");
+        stop_runtime(&plan, &second).expect("stop runtime again");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keep_state_stays_locked_while_a_host_outlives_the_process_that_started_it() {
+        const APP_PLAN: &str = "FABRIC_KEEP_STATE_TEST_APP_PLAN";
+        if let Ok(path) = std::env::var(APP_PLAN) {
+            // The app: start a runtime, then exit without stopping it.
+            let plan: RunPlan =
+                serde_json::from_str(&fs::read_to_string(path).expect("read plan")).expect("plan");
+            start_runtime(&plan).expect("start runtime in the app");
+            std::process::exit(0);
+        }
+        let (root, plan) = local_host_plan_keeping_state_in("linger_after_exit");
+        let plan_path = root.join("plan.json");
+        fs::write(&plan_path, serde_json::to_string(&plan).expect("plan JSON"))
+            .expect("write plan");
+        let app = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "runtime::tests::keep_state_stays_locked_while_a_host_outlives_the_process_that_started_it",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(APP_PLAN, &plan_path)
+            .status()
+            .expect("run the app");
+        assert!(app.success(), "{app}");
+        let pid_path = root.join("host.pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pid_path.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let host: libc::pid_t = fs::read_to_string(&pid_path)
+            .expect("the host outlives the app")
+            .trim()
+            .parse()
+            .expect("host pid");
+
+        let second = start_runtime(&plan);
+        // SAFETY: kill has no memory-safety preconditions.
+        unsafe { libc::kill(host, libc::SIGKILL) };
+        let error = second.expect_err("the surviving host still uses the state");
+        assert!(matches!(error, FabricError::StateInUse { .. }), "{error}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let runtime = loop {
+            match start_runtime(&plan) {
+                Ok(runtime) => break runtime,
+                Err(FabricError::StateInUse { .. }) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("start after the host exited: {error}"),
+            }
+        };
+        stop_runtime(&plan, &runtime).expect("stop runtime");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn keep_state_lets_a_service_and_one_connected_runtime_use_the_state_folder() {
+        let (root, plan) = local_host_plan_keeping_state();
+        let service = prepare_service(&plan).expect("prepare service");
+
+        let first = start_runtime_with_service(&plan, &service).expect("first connected runtime");
+        let error = start_runtime_with_service(&plan, &service)
+            .expect_err("a second connected runtime must not share the folder");
+        assert!(matches!(error, FabricError::StateInUse { .. }), "{error}");
+        let error = start_runtime(&plan).expect_err("an independent runtime must not share it");
+        assert!(matches!(error, FabricError::StateInUse { .. }), "{error}");
+        stop_runtime(&plan, &first).expect("stop first runtime");
+        let second = start_runtime_with_service(&plan, &service)
+            .expect("connect once the first runtime stopped");
+        stop_runtime(&plan, &second).expect("stop second runtime");
+        release_service(&plan, &service).expect("release service");
+        let independent = start_runtime(&plan).expect("start once the service is released");
+        stop_runtime(&plan, &independent).expect("stop independent runtime");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keep_state_stays_locked_while_a_connected_host_outlives_its_service() {
+        const APP_PLAN: &str = "FABRIC_KEEP_STATE_SERVICE_TEST_PLAN";
+        if let Ok(path) = std::env::var(APP_PLAN) {
+            let plan: RunPlan =
+                serde_json::from_str(&fs::read_to_string(path).expect("read plan")).expect("plan");
+            let service = prepare_service(&plan).expect("prepare service in the app");
+            start_runtime_with_service(&plan, &service).expect("connect runtime in the app");
+            // The service can exit before a connected host finishes cleanup.
+            let record = local_services().get(&service.service_id).cloned().unwrap();
+            let mut record = record.lock().unwrap_or_else(|error| error.into_inner());
+            record.host.child.kill().expect("kill service host");
+            record.host.child.wait().expect("wait for service host");
+            std::process::exit(0);
+        }
+        let (root, plan) = local_host_plan_keeping_state_in("linger_after_exit");
+        let plan_path = root.join("plan.json");
+        fs::write(&plan_path, serde_json::to_string(&plan).expect("plan JSON"))
+            .expect("write plan");
+        let app = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "runtime::tests::keep_state_stays_locked_while_a_connected_host_outlives_its_service",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(APP_PLAN, &plan_path)
+            .status()
+            .expect("run the app");
+        assert!(app.success(), "{app}");
+        let pid_path = root.join("host.pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pid_path.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let host: libc::pid_t = fs::read_to_string(&pid_path)
+            .expect("the connected host outlives the app and service")
+            .trim()
+            .parse()
+            .expect("connected host pid");
+        let second = start_runtime(&plan);
+        if let Ok(runtime) = &second {
+            stop_runtime(&plan, runtime).expect("stop overlapping runtime");
+        }
+        // SAFETY: the test owns this host, which remains alive until signalled.
+        unsafe { libc::kill(host, libc::SIGKILL) };
+        let error = second.expect_err("the connected host still uses the state");
+        assert!(matches!(error, FabricError::StateInUse { .. }), "{error}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let runtime = loop {
+            match start_runtime(&plan) {
+                Ok(runtime) => break runtime,
+                Err(FabricError::StateInUse { .. }) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("start after the connected host exited: {error}"),
+            }
+        };
+        stop_runtime(&plan, &runtime).expect("stop replacement runtime");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn keep_state_lets_a_runtime_connect_after_another_failed_to_stop() {
+        let (root, plan) = local_host_plan_keeping_state_in("stop_failure");
+        let service = prepare_service(&plan).expect("prepare service");
+
+        let first = start_runtime_with_service(&plan, &service).expect("first connected runtime");
+        stop_runtime(&plan, &first).expect_err("the adapter fails its stop");
+        let second = start_runtime_with_service(&plan, &service)
+            .expect("connect once the first runtime's host is gone");
+        stop_runtime(&plan, &second).expect_err("the adapter fails its stop");
+        assert!(matches!(
+            release_service(&plan, &service),
+            Err(FabricError::AdapterLifecycleOperation { .. })
+        ));
+        release_service(&plan, &service).expect("retry release service");
+        assert!(!local_services().contains_key(&service.service_id));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn keep_state_rejects_service_connection_after_relative_base_changes() {
+        const APP_PLAN: &str = "FABRIC_KEEP_STATE_RELATIVE_PLAN";
+        if let Ok(path) = std::env::var(APP_PLAN) {
+            let mut plan: RunPlan =
+                serde_json::from_str(&fs::read_to_string(path).expect("read plan")).expect("plan");
+            plan.base_dir = PathBuf::from(".");
+            let original = std::env::current_dir().expect("original directory");
+            plan.config
+                .harness
+                .as_mut()
+                .expect("harness")
+                .settings
+                .insert("cwd".to_string(), serde_json::json!(original));
+            let service = prepare_service(&plan).expect("prepare service with relative base");
+            let runtime = start_runtime_with_service(&plan, &service)
+                .expect("connect from the original directory");
+            stop_runtime(&plan, &runtime).expect("stop connected runtime");
+            std::env::set_current_dir("other").expect("change directory in isolated app");
+            let second = start_runtime_with_service(&plan, &service);
+            if let Ok(runtime) = &second {
+                stop_runtime(&plan, runtime).expect("stop unexpected connected runtime");
+            }
+            std::env::set_current_dir(original).expect("restore app directory");
+            release_service(&plan, &service).expect("release service");
+            assert!(
+                matches!(second, Err(FabricError::ServiceHandleMismatch { .. })),
+                "a service connection must remain bound to its original directory: {second:?}"
+            );
+            std::process::exit(0);
+        }
+        let (root, plan) = local_host_plan_keeping_state();
+        fs::create_dir(root.join("other")).expect("create other directory");
+        let plan_path = root.join("plan.json");
+        fs::write(&plan_path, serde_json::to_string(&plan).expect("plan JSON"))
+            .expect("write plan");
+        let app = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "runtime::tests::keep_state_rejects_service_connection_after_relative_base_changes",
+                "--exact",
+                "--nocapture",
+            ])
+            .current_dir(&root)
+            .env(APP_PLAN, &plan_path)
+            .status()
+            .expect("run isolated app");
+        let _ = fs::remove_dir_all(root);
+        assert!(app.success(), "{app}");
+    }
+
+    #[test]
+    fn cold_resume_selection_does_not_rebind_a_retained_service() {
+        let (root, plan) = local_host_plan_keeping_state();
+        let service = prepare_service(&plan).expect("prepare service");
+        let mut selected = plan.clone();
+        selected.session_ref = Some(SessionRef {
+            schema_version: SESSION_REF_SCHEMA_VERSION.to_string(),
+            adapter_id: "acme.fabric.local-host".to_string(),
+            session_id: "native-conversation".to_string(),
+        });
+        let validation = validate_service_handle(&selected, &service);
+        release_service(&plan, &service).expect("release service");
+        let _ = fs::remove_dir_all(root);
+        validation.expect("conversation selection does not change the service");
+    }
+
+    #[test]
+    fn cold_resume_kept_state_is_excluded_from_tracked_workspace_artifacts() {
+        let (root, plan) = local_host_plan_keeping_state();
+        let runtime = start_runtime(&plan).expect("start runtime");
+        let state = root.join("artifacts/.fabric/state/acme.fabric.local-host/assistant");
+        fs::write(root.join("notes.txt"), "public workspace note\n").unwrap();
+        fs::write(state.join("credentials.json"), "retained-private-marker\n").unwrap();
+        for arguments in [
+            vec!["init", "-q"],
+            vec!["add", "--intent-to-add", "--", "."],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args(arguments)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let destination = root.join("captured");
+        fs::create_dir(&destination).unwrap();
+        let mut manifest = ArtifactManifest {
+            root: Some(root.join("artifacts")),
+            artifacts: Vec::new(),
+        };
+        let mut observed = runtime.clone();
+        observed.environment.workspace = Some(root.clone());
+        collect_workspace_artifacts(&mut manifest, &destination, &observed, &mut Vec::new())
+            .unwrap();
+        let patch = fs::read_to_string(destination.join("workspace.patch")).unwrap();
+        stop_runtime(&plan, &runtime).unwrap();
+        let _ = fs::remove_dir_all(root);
+        assert!(patch.contains("public workspace note"));
+        assert!(!patch.contains("retained-private-marker"));
+    }
+
     fn local_host_plan_with_env_name(name: &str) -> (PathBuf, RunPlan) {
         let (root, plan) = local_host_plan("success");
         let mut config = plan.config;
@@ -4846,6 +8807,7 @@ for line in sys.stdin:
             result.output["context_env"]["FABRIC_NORMALIZED_ENV"],
             serde_json::json!("visible")
         );
+        assert_eq!(result.output["state_dir"], Value::Null);
         let persisted_invocation: Value = serde_json::from_str(
             &fs::read_to_string(
                 result.metadata["fabric_invocation"]
@@ -5051,7 +9013,8 @@ for line in sys.stdin:
         let runtime = start_runtime(&plan).expect("start local host");
         let (transport, capture) = openai_stream_listener("stream-secret");
 
-        let result = invoke_openai_stream(&plan, &runtime, RunRequest::text("stream"), transport)
+        let request = RunRequest::text("stream");
+        let result = invoke_openai_stream(&plan, &runtime, request.clone(), transport.clone())
             .expect("stream invocation");
         let records = capture.join().expect("stream capture");
 
@@ -5093,6 +9056,14 @@ for line in sys.stdin:
         assert_eq!(persisted["stream"]["invocation_id"], result.invocation_id);
         assert_eq!(persisted["stream"]["request_id"], result.request_id);
 
+        let replayed = invoke_openai_stream(&plan, &runtime, request.clone(), transport);
+        assert!(
+            matches!(replayed, Err(FabricError::AdapterLifecycleOperation { code, .. })
+            if code == "stream_replay_unsupported")
+        );
+        assert!(matches!(invoke_runtime(&plan, &runtime, request),
+            Err(FabricError::AdapterLifecycleOperation { code, .. })
+            if code == "request_conflict"));
         stop_runtime(&plan, &runtime).expect("stop local host");
         let _ = fs::remove_dir_all(root);
     }
@@ -5666,6 +9637,8 @@ for line in sys.stdin:
         environment.provider = "remote".to_string();
         let runtime_id = new_id("runtime");
         let runtime = RuntimeHandle {
+            session_ref: None,
+            recovery_warnings: Vec::new(),
             runtime_binding: runtime_binding(&runtime_id, None, &plan, &environment)
                 .expect("runtime binding"),
             runtime_id,
@@ -5758,6 +9731,18 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn omitted_invocation_timeout_has_no_total_deadline() {
+        let (root, plan) = local_host_plan("success");
+        assert_eq!(local_host_invoke_timeout(&plan).expect("no timeout"), None);
+        let runtime = start_runtime(&plan).expect("start local host");
+        let result =
+            invoke_runtime(&plan, &runtime, RunRequest::text("no deadline")).expect("invoke");
+        assert!(result.output["deadline_millis"].is_null());
+        stop_runtime(&plan, &runtime).expect("stop local host");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn short_invocation_timeouts_split_adapter_deadline_and_reserve() {
         let before = now_millis();
         let deadline = u128::from(adapter_deadline_millis(Duration::from_secs(4)).unwrap());
@@ -5769,6 +9754,7 @@ for line in sys.stdin:
     fn local_host_invoke_timeout_evicts_and_terminates_host() {
         let (root, plan) = local_host_plan("invoke_timeout");
         let runtime = start_runtime(&plan).expect("start local host");
+        crate::check::register(&runtime, vec![crate::check::CheckLevel::Live]);
         let host = local_hosts()
             .get(&runtime.runtime_id)
             .cloned()
@@ -5791,6 +9777,12 @@ for line in sys.stdin:
                 ..
             } if code == "host_timeout" && diagnostics.contains("invoke accepted without response")
         ));
+        let FabricError::AdapterLifecycleOperation { metadata, .. } = &error else {
+            panic!("expected lifecycle deadline error");
+        };
+        assert_eq!(metadata["owner"], "fabric_runtime");
+        assert_eq!(metadata["timeout_seconds"], 0.1);
+        assert_eq!(metadata["cause_code"], "host_timeout");
         assert!(!local_hosts().contains_key(&runtime.runtime_id));
         assert!(
             host.lock()
@@ -5803,6 +9795,28 @@ for line in sys.stdin:
         );
         assert!(!runtime_dir.exists());
 
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        assert_eq!(local_host_has_exited(&runtime.runtime_id), Some(true));
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        for level in ["live", "active", "ready"] {
+            let request = serde_json::from_value(serde_json::json!({
+                "scope": "runtime", "runtime_id": runtime.runtime_id,
+                "level": level, "timeout_seconds": 0.5,
+            }))
+            .unwrap();
+            let report = crate::check::check_environment(&runtime.environment, &request).unwrap();
+            assert_eq!(report.outcome, crate::check::CheckOutcome::Failed);
+            assert_eq!(
+                report.reason_code,
+                Some(crate::check::CheckReason::AgentExited)
+            );
+            assert_eq!(
+                report.runtime.unwrap().state,
+                crate::check::CheckRuntimeState::Failed
+            );
+        }
+
         let retry = invoke_runtime(&plan, &runtime, RunRequest::text("retry"))
             .expect_err("timed-out runtime must remain unavailable");
         assert!(matches!(
@@ -5811,6 +9825,7 @@ for line in sys.stdin:
         ));
         let stopped = stop_runtime(&plan, &runtime).expect("stop after timeout is idempotent");
         assert_eq!(stopped[0].metadata["already_stopped"], true);
+        assert!(local_host_has_exited(&runtime.runtime_id).is_none());
 
         let _ = fs::remove_dir_all(root);
     }
@@ -6105,7 +10120,7 @@ for line in sys.stdin:
         ));
         assert!(matches!(
             second_error,
-            FabricError::AdapterLifecycleOperation { code, .. } if code == "host_crashed"
+            FabricError::AdapterLifecycleOperation { code, .. } if code == "host_unavailable"
         ));
         assert!(!local_hosts().contains_key(&runtime.runtime_id));
         let stopped = stop_runtime(&plan, &runtime).expect("stop after timeout is idempotent");
@@ -6138,6 +10153,33 @@ for line in sys.stdin:
         stop_runtime(&plan, &runtime).expect("stop local host");
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn run_plan_checks_stop_events_and_stop_errors_in_final_budget() {
+        let (root, mut plan) = local_host_plan("success");
+        let original = run_plan(&plan, RunRequest::text("test")).unwrap();
+        let initial_bytes = serde_json::to_vec(&original).unwrap().len() as u32;
+        plan.config.runtime.response_limits = Some(crate::ResponseLimits {
+            max_response_bytes: initial_bytes,
+            ..Default::default()
+        });
+        let event = event_with_metadata("stop", "x".repeat(2048), BTreeMap::new());
+        let stop_error = lifecycle_error(
+            AdapterLifecycleOperation::Stop,
+            "test",
+            "stop_failed",
+            "x".repeat(2048),
+            "",
+        );
+        for stopped in [Ok(vec![event]), Err(stop_error)] {
+            let result = finish_run_result(&plan, original.clone(), stopped).unwrap();
+            assert_eq!(result.status, RunStatus::Failed);
+            let error = result.error.unwrap();
+            assert_eq!(error.code, "response_limit_exceeded");
+            assert!(error.metadata["observed"].as_u64().unwrap() > u64::from(initial_bytes));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6201,7 +10243,6 @@ for line in sys.stdin:
     #[test]
     fn local_host_enriches_typed_usage_artifacts_and_extensions() {
         let (root, plan) = local_host_plan("typed_result");
-
         let result = run_plan(&plan, RunRequest::text("enrich")).expect("normalized result");
 
         assert_eq!(result.status, RunStatus::Succeeded);
@@ -6372,6 +10413,7 @@ for line in sys.stdin:
     #[test]
     fn agent_run_request_projection_keeps_only_southbound_fields() {
         let request = RunRequest {
+            acknowledge_recovery: false,
             request_id: "request-1".to_string(),
             relay_session_root: None,
             input: serde_json::json!({"task": "review"}),
@@ -6439,6 +10481,269 @@ for line in sys.stdin:
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn health_reports_exited_hosts_for_all_health_adapters_without_the_invocation_lock() {
+        use crate::check::{
+            CheckLevel, CheckOutcome, CheckReason, CheckRequest, CheckRuntimeState,
+        };
+
+        let (root, plan) = local_host_plan("success");
+        let mut runtime = start_runtime(&plan).expect("start local host");
+        let original_adapter_id = runtime.adapter_id.clone();
+        let mut adapters = Vec::new();
+        let adapter_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters");
+        for language in ["python", "typescript"] {
+            for entry in fs::read_dir(adapter_root.join(language)).unwrap() {
+                let directory = entry.unwrap().path();
+                if !directory.is_dir() || directory.file_name().unwrap() == "node_modules" {
+                    continue;
+                }
+                for file in fs::read_dir(directory).unwrap() {
+                    let file = file.unwrap().path();
+                    if !file.to_string_lossy().ends_with(".fabric-adapter.json") {
+                        continue;
+                    }
+                    let descriptor: Value =
+                        serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+                    if let Some(levels) = descriptor["capabilities"]["metadata"]["health_checks"]
+                        .as_array()
+                        .filter(|levels| !levels.is_empty())
+                    {
+                        adapters.push((
+                            descriptor["adapter_id"].as_str().unwrap().to_owned(),
+                            serde_json::from_value::<Vec<CheckLevel>>(Value::Array(levels.clone()))
+                                .unwrap(),
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            !adapters.is_empty(),
+            "health-capable adapter descriptors exist"
+        );
+        // Third-party adapters must receive the same evidence without an ID allowlist.
+        adapters.push(("acme.fabric.health-test".into(), vec![CheckLevel::Live]));
+        let request = serde_json::from_value::<CheckRequest>(serde_json::json!({
+            "scope": "runtime", "runtime_id": runtime.runtime_id,
+            "level": "ready", "timeout_seconds": 0.5,
+        }))
+        .unwrap();
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        // An invocation owns this lock. Health must not acquire the lock.
+        let mut host = host.lock().unwrap();
+        for (adapter_id, levels) in &adapters {
+            runtime.adapter_id = Some(adapter_id.clone());
+            crate::check::register(&runtime, levels.clone());
+            let before = crate::check::check_environment(&runtime.environment, &request).unwrap();
+            assert_eq!(before.outcome, CheckOutcome::Unknown, "{adapter_id}");
+            assert_eq!(
+                before.reason_code,
+                Some(CheckReason::ProbeError),
+                "{adapter_id}"
+            );
+        }
+
+        let process = local_host_processes()
+            .get(&runtime.runtime_id)
+            .unwrap()
+            .clone();
+        host.child.kill().expect("kill the owned adapter host");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while snapshot_local_host(&runtime.runtime_id, Some(&process)).is_ok() {
+            assert!(Instant::now() < deadline, "killed host did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Cover both an unreaped exited process and one whose PID is gone.
+        for reaped in [false, true] {
+            if reaped {
+                host.child.wait().expect("reap exited host");
+            }
+            for (adapter_id, levels) in &adapters {
+                runtime.adapter_id = Some(adapter_id.clone());
+                crate::check::register(&runtime, levels.clone());
+                let report =
+                    crate::check::check_environment(&runtime.environment, &request).unwrap();
+                assert_eq!(
+                    report.outcome,
+                    CheckOutcome::Failed,
+                    "{adapter_id}: {report:?}"
+                );
+                assert_eq!(
+                    report.reason_code,
+                    Some(CheckReason::AgentExited),
+                    "{adapter_id}"
+                );
+                assert_eq!(
+                    report.runtime.unwrap().state,
+                    CheckRuntimeState::Failed,
+                    "{adapter_id}"
+                );
+                assert_eq!(
+                    report.checks.len(),
+                    1,
+                    "later levels must not run: {adapter_id}"
+                );
+                assert_eq!(report.checks[0].name, crate::check::CheckStage::Live);
+                assert_eq!(
+                    report.checks[0].source,
+                    crate::check::CheckSource::AdapterLiveness
+                );
+                assert!(report.checks[0].observed_at.is_some());
+                assert!(report.elapsed_ms < 500.0);
+            }
+        }
+        // Without retained process identity, a failed connection remains inconclusive.
+        local_host_processes().remove(&runtime.runtime_id);
+        crate::check::register(&runtime, vec![CheckLevel::Live]);
+        let missing = crate::check::check_environment(&runtime.environment, &request).unwrap();
+        assert_eq!(missing.outcome, CheckOutcome::Unknown);
+        assert_eq!(missing.reason_code, Some(CheckReason::ProbeError));
+        local_host_processes().insert(runtime.runtime_id.clone(), process);
+        crate::check::register(&runtime, vec![]);
+        let unsupported = crate::check::check_environment(&runtime.environment, &request).unwrap();
+        assert_eq!(unsupported.outcome, CheckOutcome::Unsupported);
+        assert_eq!(
+            unsupported.reason_code,
+            Some(CheckReason::UnsupportedAdapter)
+        );
+        assert!(unsupported.checks.is_empty());
+        crate::check::invalidate_runtime(&runtime);
+        runtime.adapter_id = original_adapter_id;
+        drop(host);
+        stop_runtime(&plan, &runtime).expect("clean up exited host");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn local_host_exit_evidence_survives_registry_contention_and_poisoning() {
+        use std::sync::mpsc;
+
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        {
+            let mut host = host.lock().unwrap();
+            host.child.kill().unwrap();
+            host.child.wait().unwrap();
+        }
+
+        let runtime_id = runtime.runtime_id.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let processes = local_host_processes();
+        let observer = thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            observed_tx
+                .send(local_host_has_exited(&runtime_id))
+                .unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let early = observed_rx.recv_timeout(Duration::from_millis(50));
+        drop(processes);
+        let contended = match early {
+            Ok(observation) => observation,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                observed_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            }
+            Err(error) => panic!("receive exit observation: {error}"),
+        };
+        observer.join().unwrap();
+
+        let poisoning = std::panic::catch_unwind(|| {
+            let _processes = local_host_processes();
+            panic!("poison the process registry for this test");
+        });
+        let poisoned = local_host_has_exited(&runtime.runtime_id);
+        LOCAL_HOST_PROCESSES.clear_poison();
+
+        stop_runtime(&plan, &runtime).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(poisoning.is_err());
+        assert_eq!((contended, poisoned), (Some(true), Some(true)));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn health_preserves_a_host_exit_during_a_failed_probe() {
+        use crate::check::{CheckOutcome, CheckReason, CheckRequest};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, plan) = local_host_plan("success");
+        let runtime = start_runtime(&plan).unwrap();
+        crate::check::register(&runtime, vec![crate::check::CheckLevel::Live]);
+        let host = local_hosts().get(&runtime.runtime_id).unwrap().clone();
+        let host = host.lock().unwrap();
+        let pid = host.child.id();
+        let process = local_host_processes()
+            .get(&runtime.runtime_id)
+            .unwrap()
+            .clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = local_host_directory(&runtime.runtime_id)
+            .unwrap()
+            .join("health.endpoint.json");
+        fs::write(
+            &endpoint,
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version": "fabric.check/v1alpha1",
+                "runtime_id": runtime.runtime_id,
+                "port": listener.local_addr().unwrap().port(),
+                "token": "0123456789abcdef".repeat(4),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        let exited = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let accept_deadline = Instant::now() + Duration::from_secs(5);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock
+                            && Instant::now() < accept_deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        panic!("timed out waiting for health connection")
+                    }
+                    Err(error) => panic!("accept health connection: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            // SAFETY: pid belongs to the still-owned host whose invocation lock is held.
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while process.has_exited() != Some(true) {
+                assert!(Instant::now() < deadline, "owned host did not exit");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Dropping the connection simulates a health channel lost with its host.
+        });
+        let request = serde_json::from_value::<CheckRequest>(serde_json::json!({
+            "scope": "runtime", "runtime_id": runtime.runtime_id, "timeout_seconds": 3.0,
+        }))
+        .unwrap();
+        let report = crate::check::check_environment(&runtime.environment, &request).unwrap();
+        exited.join().unwrap();
+        drop(host);
+        stop_runtime(&plan, &runtime).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(report.outcome, CheckOutcome::Failed, "{report:?}");
+        assert_eq!(report.reason_code, Some(CheckReason::AgentExited));
+        assert!(report.checks[0].observed_at.is_some());
+    }
+
+    #[test]
     fn local_host_crash_is_terminal_for_runtime() {
         let (root, plan) = local_host_plan("crash_after_start");
         let runtime = start_runtime(&plan).expect("start local host");
@@ -6487,6 +10792,31 @@ for line in sys.stdin:
     }
 
     #[test]
+    #[cfg(unix)]
+    fn local_host_stop_cleans_children_even_when_host_exits_before_reply() {
+        let (root, plan) = local_host_plan("stop_exit_child");
+        let runtime = start_runtime(&plan).expect("start local host");
+        let pid: u32 = fs::read_to_string(root.join("child.pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let child = LocalHostProcess::new(pid, SystemTime::now());
+        stop_runtime(&plan, &runtime).expect("stop local host");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while child.has_exited() != Some(true) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let survived = child.has_exited() != Some(true);
+        if survived {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        assert!(!survived, "native writer survived successful cleanup");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn local_host_stop_failure_still_releases_host() {
         let (root, plan) = local_host_plan("stop_failure");
         let runtime = start_runtime(&plan).expect("start local host");
@@ -6501,19 +10831,28 @@ for line in sys.stdin:
 
     #[test]
     fn run_plan_preserves_completed_result_when_stop_fails() {
-        let (root, plan) = local_host_plan("stop_failure");
+        for (mode, cause) in [("stop_failure", "fake_stop"), ("stop_deadline", "timeout")] {
+            let (root, plan) = local_host_plan(mode);
 
-        let result = run_plan(&plan, RunRequest::text("completed"))
-            .expect("completed result with stop failure");
+            let result = run_plan(&plan, RunRequest::text("completed"))
+                .expect("completed result with stop failure");
 
-        assert_eq!(result.status, RunStatus::Failed);
-        assert_eq!(result.output["input"], "completed");
-        let error = result.error.expect("stop error");
-        assert_eq!(error.stage, ErrorStage::Stop);
-        assert_eq!(error.code, "runtime_stop_failed");
-        assert!(error.message.contains("fake_stop"), "{}", error.message);
+            assert_eq!(result.status, RunStatus::Failed);
+            assert_eq!(result.output["input"], "completed");
+            let error = result.error.expect("stop error");
+            assert_eq!(error.stage, ErrorStage::Stop);
+            assert_eq!(error.code, "runtime_stop_failed");
+            assert!(error.message.contains(cause), "{}", error.message);
+            if mode == "stop_deadline" {
+                assert_eq!(error.metadata["owner"], "adapter");
+                assert_eq!(error.metadata["timeout_seconds"], 300);
+                assert_eq!(error.metadata["cause_code"], "adapter_stop_timeout");
+            } else {
+                assert!(error.metadata.is_empty());
+            }
 
-        let _ = fs::remove_dir_all(root);
+            let _ = fs::remove_dir_all(root);
+        }
     }
     #[test]
     fn default_environment_prepares_through_local_provider() {

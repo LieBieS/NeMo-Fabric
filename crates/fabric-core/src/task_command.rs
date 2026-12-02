@@ -26,11 +26,22 @@ pub(crate) enum TaskCommand {
     Start {
         agent: String,
         config: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_ref: Option<crate::SessionRef>,
     },
     Invoke {
         agent: String,
         runtime_id: String,
         request: Value,
+    },
+    Status {
+        agent: String,
+        runtime_id: String,
+    },
+    Result {
+        agent: String,
+        runtime_id: String,
+        request_id: String,
     },
     Stop {
         agent: String,
@@ -51,6 +62,8 @@ pub(crate) struct TaskDiagnostic {
     pub(crate) code: String,
     pub(crate) stage: String,
     pub(crate) effects: String,
+    #[serde(default)]
+    pub(crate) details: std::collections::BTreeMap<String, Value>,
 }
 
 #[cfg(test)]

@@ -12,12 +12,12 @@
 
 use super::*;
 use crate::config::{DiscoveryConfig, EnvironmentConfig, ResolutionStrategy};
-use crate::environment::{collect_artifacts, command_runtime};
+use crate::environment::{collect_artifacts, command_runtime, command_runtime_with_limits};
 use crate::task_command::{TaskCommand, TaskCommandResponse};
 
 pub(super) struct OpenShellRuntimeAdapter;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum State {
     Starting,
     Active,
@@ -29,6 +29,7 @@ enum State {
 }
 #[derive(Clone)]
 struct Binding {
+    session_ref: Option<SessionRef>,
     host_execution: Option<crate::ExecutionEvidence>,
     sandbox_software: Option<crate::provenance::SandboxSoftwareReport>,
     state: State,
@@ -82,13 +83,62 @@ pub(super) fn check_agent(
         .filter(|binding| matches!(binding.state, State::Active | State::Invoking))
         .and_then(|binding| binding.agent.clone()))
 }
-fn invoke_seconds(plan: &RunPlan) -> Result<u64> {
-    let seconds = plan.config.runtime.timeout_seconds.unwrap_or(240.0);
-    if !seconds.is_finite() || seconds <= 0.0 || seconds > 300.0 {
-        return Err(FabricError::InvalidConfig {field: "runtime.timeout_seconds".to_string(), reason: "OpenShell buffered invocation supports a timeout greater than zero and at most 300 seconds".to_string()});
-    }
-    Ok(seconds.ceil() as u64)
+fn invoke_seconds(plan: &RunPlan) -> Result<Option<u64>> {
+    plan.config
+        .runtime
+        .timeout_seconds
+        .map(|seconds| {
+            if !seconds.is_finite() || seconds <= 0.0 || seconds.ceil() >= u64::MAX as f64 {
+                return Err(FabricError::InvalidConfig {
+                    field: "runtime.timeout_seconds".to_string(),
+                    reason: "must be a positive, finite, representable timeout".to_string(),
+                });
+            }
+            Ok(seconds.ceil() as u64)
+        })
+        .transpose()
 }
+
+/// Wait for a passing server check within the readiness allowance.
+/// Failed readiness clears only the provisional start binding; no start is sent.
+fn wait_for_server(
+    key: &str,
+    deadline: Instant,
+    mut check: impl FnMut(f64) -> Result<crate::CheckReport>,
+) -> Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // The allowance includes provider startup and the complete round trip.
+        let passed = check(remaining.as_secs_f64())
+            .is_ok_and(|report| report.outcome == crate::CheckOutcome::Passed);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if passed {
+            if !remaining.is_zero() {
+                return Ok(());
+            }
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+    if let Some(bindings) = BINDINGS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get_mut(key)
+    {
+        bindings.remove(START_KEY);
+    }
+    Err(lifecycle_error(
+        AdapterLifecycleOperation::Start,
+        "unconfirmed",
+        "host_unavailable",
+        "Fabric runtime server did not become ready before the startup deadline",
+        "",
+    ))
+}
+
 fn task_root(path: Option<&Path>, field: &str, default: Option<&str>) -> Result<PathBuf> {
     let value = path
         .and_then(Path::to_str)
@@ -145,7 +195,7 @@ fn task_config(plan: &RunPlan, environment: &EnvironmentHandle) -> Result<crate:
         "artifacts",
         Some("/sandbox/artifacts"),
     )?;
-    let timeout = invoke_seconds(plan)?;
+    invoke_seconds(plan)?;
     let env_names = plan
         .config
         .environment
@@ -161,7 +211,6 @@ fn task_config(plan: &RunPlan, environment: &EnvironmentHandle) -> Result<crate:
         env_names,
     )?);
     config.runtime.artifacts = Some(artifacts.clone());
-    config.runtime.timeout_seconds = Some(timeout as f64);
     if let Some(harness) = &mut config.harness {
         harness.resolution = Some(ResolutionStrategy::Preinstalled);
     }
@@ -188,22 +237,22 @@ fn task_config(plan: &RunPlan, environment: &EnvironmentHandle) -> Result<crate:
     }
     Ok(config)
 }
+#[cfg(test)]
 fn set_state(key: &str, runtime_id: &str, state: State) {
-    BINDINGS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+    let mut bindings = BINDINGS.lock().unwrap_or_else(|error| error.into_inner());
+    let binding = bindings
         .entry(key.to_string())
         .or_default()
-        .insert(
-            runtime_id.to_string(),
-            Binding {
-                host_execution: None,
-                sandbox_software: None,
-                state,
-                runtime_id: Some(runtime_id.to_string()),
-                agent: None,
-            },
-        );
+        .entry(runtime_id.to_string())
+        .or_insert_with(|| Binding {
+            session_ref: None,
+            host_execution: None,
+            sandbox_software: None,
+            state,
+            runtime_id: Some(runtime_id.to_string()),
+            agent: None,
+        });
+    binding.state = state;
 }
 fn set_start_state(key: &str, state: State) {
     let mut bindings = BINDINGS.lock().unwrap_or_else(|error| error.into_inner());
@@ -212,6 +261,7 @@ fn set_start_state(key: &str, state: State) {
     environment_bindings.insert(
         UNKNOWN_START_KEY.to_string(),
         Binding {
+            session_ref: None,
             host_execution: None,
             sandbox_software: None,
             state,
@@ -227,19 +277,20 @@ fn command_value(
 ) -> Result<Value> {
     match response {
         TaskCommandResponse::Returned { value } => Ok(value),
-        TaskCommandResponse::Rejected { error } => Err(lifecycle_error(
-            operation,
-            runtime_id,
-            error.code,
-            format!(
+        TaskCommandResponse::Rejected { error } => Err(FabricError::AdapterLifecycleOperation {
+            operation: operation.as_str(),
+            runtime_id: runtime_id.to_string(),
+            code: error.code,
+            message: format!(
                 "task command rejected during {} ({} effects)",
                 error.stage, error.effects
             ),
-            "",
-        )),
+            diagnostics: String::new(),
+            metadata: error.details,
+        }),
     }
 }
-fn claim(runtime: &RuntimeHandle, stopping: bool) -> Result<Option<String>> {
+fn claim(runtime: &RuntimeHandle, stopping: bool) -> Result<Option<(String, State)>> {
     let key = resource_key(&runtime.environment)?;
     let mut bindings = BINDINGS.lock().unwrap_or_else(|error| error.into_inner());
     let environment_bindings = bindings.get_mut(&key).ok_or_else(|| {
@@ -280,12 +331,25 @@ fn claim(runtime: &RuntimeHandle, stopping: bool) -> Result<Option<String>> {
             "",
         ));
     }
+    if !stopping && binding.session_ref != runtime.session_ref {
+        return Err(session_error(
+            "session_identity_changed",
+            "runtime handle does not match the bound native session",
+        ));
+    }
     if stopping && binding.state == State::Stopped {
         return Ok(None);
     }
-    if binding.state != State::Active
-        && !(stopping && matches!(binding.state, State::Unknown | State::Invoking))
-    {
+    if stopping && binding.state == State::Invoking {
+        return Err(lifecycle_error(
+            AdapterLifecycleOperation::Stop,
+            &runtime.runtime_id,
+            "runtime_busy",
+            "Runtime has an invocation in flight",
+            "",
+        ));
+    }
+    if binding.state != State::Active && !(stopping && binding.state == State::Unknown) {
         return Err(lifecycle_error(
             AdapterLifecycleOperation::Invoke,
             &runtime.runtime_id,
@@ -294,12 +358,13 @@ fn claim(runtime: &RuntimeHandle, stopping: bool) -> Result<Option<String>> {
             "",
         ));
     }
+    let previous = binding.state;
     binding.state = if stopping {
         State::Stopping
     } else {
         State::Invoking
     };
-    Ok(Some(key))
+    Ok(Some((key, previous)))
 }
 
 impl RuntimeAdapter for OpenShellRuntimeAdapter {
@@ -332,6 +397,7 @@ impl RuntimeAdapter for OpenShellRuntimeAdapter {
             environment_bindings.insert(
                 START_KEY.to_string(),
                 Binding {
+                    session_ref: None,
                     host_execution: None,
                     sandbox_software: None,
                     state: State::Starting,
@@ -340,13 +406,24 @@ impl RuntimeAdapter for OpenShellRuntimeAdapter {
                 },
             );
         }
-        // TODO(#428): Sandbox readiness can precede the Fabric server socket.
-        // Poll the server-scope `fabric-agent-ctl check` here before Start.
+        // Sandbox readiness can precede the Fabric server socket. Give readiness
+        // its own allowance so a slow server cannot consume the Start budget.
+        let deadline = Instant::now() + Duration::from_secs(105);
+        wait_for_server(&key, deadline, |timeout_seconds| {
+            crate::check::check_environment(
+                &environment,
+                &crate::CheckRequest::Server {
+                    schema_version: Default::default(),
+                    timeout_seconds,
+                },
+            )
+        })?;
         let command = TaskCommand::Start {
+            session_ref: plan.session_ref.clone(),
             agent: plan.agent_name.clone(),
             config,
         };
-        let response = command_runtime(&environment, &command, 105);
+        let response = command_runtime(&environment, &command, Some(105));
         if let Ok(TaskCommandResponse::Rejected { error }) = &response
             && error.effects == "none"
             && !matches!(
@@ -394,7 +471,25 @@ impl RuntimeAdapter for OpenShellRuntimeAdapter {
                 "",
             ));
         }
+        let confirmed = match (crate::session::selection(plan)?, task.session_ref.as_ref()) {
+            (Some(expected), Some(reference)) => reference == &expected,
+            (None, Some(reference)) => {
+                crate::session::durable(plan)
+                    && reference.validate().is_ok()
+                    && Some(reference.adapter_id.clone()) == adapter_id(plan)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !confirmed {
+            return Err(session_error(
+                "session_resume_unconfirmed",
+                "task did not confirm the selected native session",
+            ));
+        }
         let runtime = RuntimeHandle {
+            session_ref: task.session_ref,
+            recovery_warnings: task.recovery_warnings,
             runtime_binding: runtime_binding(&task.runtime_id, None, plan, &environment)?,
             runtime_id: task.runtime_id,
             agent_name: task.agent_name,
@@ -421,6 +516,7 @@ impl RuntimeAdapter for OpenShellRuntimeAdapter {
             environment_bindings.insert(
                 runtime.runtime_id.clone(),
                 Binding {
+                    session_ref: runtime.session_ref.clone(),
                     state: State::Active,
                     runtime_id: Some(runtime.runtime_id.clone()),
                     agent: Some(runtime.agent_name.clone()),
@@ -446,10 +542,16 @@ impl RuntimeAdapter for OpenShellRuntimeAdapter {
             runtime_id: runtime.runtime_id.clone(),
             request: serde_json::to_value(&request).map_err(FabricError::SerializeJson)?,
         };
-        let key = claim(runtime, false)?.expect("active invocation binding");
+        let (key, _) = claim(runtime, false)?.expect("active invocation binding");
         let mut confirmed = false;
         let result = (|| {
-            let response = command_runtime(&runtime.environment, &command, timeout + 15)?;
+            // Leave room for command completion and the provider response envelope.
+            let response = command_runtime_with_limits(
+                &runtime.environment,
+                &command,
+                timeout.map(|seconds| seconds.saturating_add(15)),
+                plan.config.runtime.response_limits.unwrap_or_default(),
+            )?;
             if let TaskCommandResponse::Rejected { error } = &response {
                 confirmed = error.effects == "none";
             }
@@ -472,6 +574,7 @@ impl RuntimeAdapter for OpenShellRuntimeAdapter {
                 || result.agent_name != runtime.agent_name
                 || result.harness != runtime.harness
                 || result.adapter_kind != runtime.adapter_kind
+                || result.session_ref != runtime.session_ref
                 || result.invocation_id.is_empty()
             {
                 return Err(lifecycle_error(
@@ -538,48 +641,67 @@ impl RuntimeAdapter for OpenShellRuntimeAdapter {
         })
     }
     fn stop(&self, runtime: &RuntimeHandle) -> Result<Vec<FabricEvent>> {
-        if let Some(key) = claim(runtime, true)? {
-            let command = TaskCommand::Stop {
-                agent: runtime.agent_name.clone(),
-                runtime_id: runtime.runtime_id.clone(),
-            };
-            let result = (|| {
-                let value = command_value(
-                    command_runtime(&runtime.environment, &command, 30)?,
+        stop_with_command(runtime, |command| {
+            command_runtime(&runtime.environment, command, Some(30))
+        })
+    }
+}
+
+/// Stop through the selected transport while preserving confirmed runtime state.
+fn stop_with_command(
+    runtime: &RuntimeHandle,
+    send: impl FnOnce(&TaskCommand) -> Result<TaskCommandResponse>,
+) -> Result<Vec<FabricEvent>> {
+    if let Some((key, previous)) = claim(runtime, true)? {
+        let command = TaskCommand::Stop {
+            agent: runtime.agent_name.clone(),
+            runtime_id: runtime.runtime_id.clone(),
+        };
+        let mut no_effect_busy = false;
+        let result = (|| {
+            let response = send(&command)?;
+            no_effect_busy = matches!(&response, TaskCommandResponse::Rejected {error} if error.code == "runtime_busy" && error.effects == "none");
+            let value = command_value(
+                response,
+                AdapterLifecycleOperation::Stop,
+                &runtime.runtime_id,
+            )?;
+            if !value.is_null() {
+                return Err(lifecycle_error(
                     AdapterLifecycleOperation::Stop,
                     &runtime.runtime_id,
-                )?;
-                if !value.is_null() {
-                    return Err(lifecycle_error(
-                        AdapterLifecycleOperation::Stop,
-                        &runtime.runtime_id,
-                        "invalid_response",
-                        "SDK stop must return null",
-                        "",
-                    ));
-                }
-                Ok(())
-            })();
-            set_state(
-                &key,
-                &runtime.runtime_id,
-                if result.is_ok() {
-                    State::Stopped
-                } else {
-                    State::Unknown
-                },
-            );
-            result?;
+                    "invalid_response",
+                    "SDK stop must return null",
+                    "",
+                ));
+            }
+            Ok(())
+        })();
+        if let Some(binding) = BINDINGS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_mut(&key)
+            .and_then(|bindings| bindings.get_mut(&runtime.runtime_id))
+            && binding.state == State::Stopping
+        {
+            binding.state = if no_effect_busy {
+                previous
+            } else if result.is_ok() {
+                State::Stopped
+            } else {
+                State::Unknown
+            };
         }
-        Ok(vec![event_with_metadata(
-            "runtime.stopped",
-            "task SDK runtime stopped",
-            BTreeMap::from([(
-                "runtime_id".to_string(),
-                Value::String(runtime.runtime_id.clone()),
-            )]),
-        )])
+        result?;
     }
+    Ok(vec![event_with_metadata(
+        "runtime.stopped",
+        "task SDK runtime stopped",
+        BTreeMap::from([(
+            "runtime_id".to_string(),
+            Value::String(runtime.runtime_id.clone()),
+        )]),
+    )])
 }
 
 pub(super) fn release(environment: &EnvironmentHandle) -> Result<()> {
@@ -611,6 +733,7 @@ pub(super) fn release(environment: &EnvironmentHandle) -> Result<()> {
         bindings.entry(key.clone()).or_default().insert(
             RELEASE_KEY.to_string(),
             Binding {
+                session_ref: None,
                 host_execution: None,
                 sandbox_software: None,
                 state: State::Releasing,
@@ -632,6 +755,7 @@ pub(super) fn release(environment: &EnvironmentHandle) -> Result<()> {
             BTreeMap::from([(
                 UNKNOWN_START_KEY.to_string(),
                 Binding {
+                    session_ref: None,
                     host_execution: None,
                     sandbox_software: None,
                     state: State::Unknown,
@@ -721,17 +845,43 @@ fn collect_result_artifacts(
         return Err(invalid_environment("artifact.identity"));
     }
     let base = resolve_path(&plan.base_dir, root);
-    let root = destination_root(&base, &result.runtime_id, &result.invocation_id)?;
     let mut seen = BTreeSet::new();
     let unique: Vec<String> = paths
         .iter()
         .filter(|path| seen.insert((*path).clone()))
         .cloned()
         .collect();
-    let files = collect_artifacts(&runtime.environment, &unique)?;
+    let limits = plan.config.runtime.response_limits.unwrap_or_default();
+    let files = match collect_artifacts(&runtime.environment, &unique, limits)? {
+        crate::environment::CollectedArtifacts::Files(files) => files,
+        crate::environment::CollectedArtifacts::Limited(error) => {
+            let configured = match error.limit.as_str() {
+                "max_artifact_bytes" => limits.max_artifact_bytes,
+                "max_artifact_file_bytes" => limits.max_artifact_file_bytes,
+                "max_artifact_files" => limits.max_artifact_files,
+                _ => return Err(invalid_environment("artifact.limit")),
+            } as u64;
+            if error.configured != configured
+                || error.observed <= configured
+                || !unique.contains(&error.asset)
+                || error.asset.contains('\0')
+            {
+                return Err(invalid_environment("artifact.limit"));
+            }
+            response_limits::reject(
+                result,
+                &error.limit,
+                configured,
+                error.observed,
+                &error.asset,
+            );
+            return Ok(());
+        }
+    };
     if files.len() != unique.len() {
         return Err(invalid_environment("artifact.correlation"));
     }
+    let root = destination_root(&base, &result.runtime_id, &result.invocation_id)?;
     for (path, file) in unique.iter().zip(files) {
         if &file.path != path {
             return Err(invalid_environment("artifact.correlation"));
@@ -783,7 +933,7 @@ fn collect_result_artifacts(
     Ok(())
 }
 
-fn is_internal_sdk_artifact(path: &str) -> bool {
+pub(super) fn is_internal_sdk_artifact(path: &str) -> bool {
     path == ".fabric"
         || path.starts_with(".fabric/")
         || matches!(path, "workspace.patch" | "workspace-status.txt")
@@ -899,6 +1049,30 @@ fn write_artifact(_root: &Path, _path: &str, _bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn guest_timeout_preserves_ownership_and_native_cause() {
+        for owner in ["adapter", "fabric_runtime"] {
+            let details = serde_json::json!({
+                "owner": owner, "timeout_seconds": 0.25,
+                "cause_code": "kiro_prompt_timeout", "native_code": "acp_prompt_timeout"
+            });
+            let response = serde_json::from_value(serde_json::json!({
+                "status": "rejected", "error": {
+                    "code": "timeout", "stage": "invoke", "effects": "unknown",
+                    "details": details
+                }
+            }))
+            .unwrap();
+            let error =
+                command_value(response, AdapterLifecycleOperation::Invoke, "guest").unwrap_err();
+            let FabricError::AdapterLifecycleOperation { code, metadata, .. } = error else {
+                panic!("expected lifecycle timeout");
+            };
+            assert_eq!(code, "timeout");
+            assert_eq!(serde_json::to_value(metadata).unwrap(), details);
+        }
+    }
+
     fn environment() -> EnvironmentHandle {
         EnvironmentHandle {
             environment_id: new_id("host-environment"),
@@ -919,6 +1093,105 @@ mod tests {
         }
     }
 
+    fn server_check(outcome: crate::CheckOutcome) -> crate::CheckReport {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": "fabric.check/v1alpha1", "scope": "server",
+            "runtime_id": null, "requested_level": null, "outcome": outcome,
+            "reason_code": null, "completed_at": "2026-11-03T00:00:00Z",
+            "elapsed_ms": 0, "server": {"state": "responding"},
+            "runtime": null, "checks": []
+        }))
+        .expect("server report")
+    }
+
+    #[test]
+    fn startup_wait_uses_the_remaining_allowance() {
+        let key = resource_key(&environment()).unwrap();
+        let mut calls = 0;
+        wait_for_server(&key, Instant::now() + Duration::from_secs(3), |seconds| {
+            assert!(seconds > 0.0 && seconds <= 3.0);
+            calls += 1;
+            Ok(server_check(if calls == 1 {
+                crate::CheckOutcome::Unknown
+            } else {
+                crate::CheckOutcome::Passed
+            }))
+        })
+        .expect("eventually responding server");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn startup_wait_allows_slow_provider_round_trips() {
+        let key = resource_key(&environment()).unwrap();
+        let mut calls = 0;
+        wait_for_server(&key, Instant::now() + Duration::from_secs(5), |seconds| {
+            calls += 1;
+            // A healthy provider needs four seconds for the complete round trip.
+            Ok(server_check(if seconds >= 4.0 {
+                crate::CheckOutcome::Passed
+            } else {
+                crate::CheckOutcome::Unknown
+            }))
+        })
+        .expect("allow a healthy provider more than three seconds");
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn readiness_can_pass_with_less_than_one_second_remaining() {
+        let key = resource_key(&environment()).unwrap();
+        wait_for_server(&key, Instant::now() + Duration::from_millis(500), |_| {
+            Ok(server_check(crate::CheckOutcome::Passed))
+        })
+        .expect("Start has its own full allowance");
+    }
+
+    #[test]
+    fn startup_wait_timeout_clears_only_the_provisional_start() {
+        for outcome in [
+            crate::CheckOutcome::Failed,
+            crate::CheckOutcome::Unknown,
+            crate::CheckOutcome::Unsupported,
+        ] {
+            let environment = environment();
+            let key = resource_key(&environment).unwrap();
+            set_state(&key, START_KEY, State::Starting);
+            set_state(&key, "other-runtime", State::Active);
+            let started = Instant::now();
+            let error = wait_for_server(&key, started + Duration::from_millis(30), |seconds| {
+                assert!(seconds > 0.0 && seconds <= 0.03);
+                Ok(server_check(outcome))
+            })
+            .unwrap_err();
+            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(
+                matches!(error, FabricError::AdapterLifecycleOperation { code, .. } if code == "host_unavailable")
+            );
+            let bindings = BINDINGS.lock().unwrap();
+            let binding = &bindings[&key];
+            assert!(!binding.contains_key(START_KEY));
+            assert!(!binding.contains_key(UNKNOWN_START_KEY));
+            assert_eq!(binding.len(), 1);
+            assert!(binding.contains_key("other-runtime"));
+            drop(bindings);
+            BINDINGS.lock().unwrap().remove(&key);
+        }
+    }
+
+    #[test]
+    fn a_late_passing_server_check_does_not_authorize_start() {
+        let key = resource_key(&environment()).unwrap();
+        set_state(&key, START_KEY, State::Starting);
+        let result = wait_for_server(&key, Instant::now() + Duration::from_millis(20), |_| {
+            thread::sleep(Duration::from_millis(30));
+            Ok(server_check(crate::CheckOutcome::Passed))
+        });
+        assert!(result.is_err());
+        assert!(!BINDINGS.lock().unwrap()[&key].contains_key(START_KEY));
+        BINDINGS.lock().unwrap().remove(&key);
+    }
+
     #[test]
     fn unknown_binding_survives_a_new_host_environment_handle() {
         let original = environment();
@@ -928,6 +1201,8 @@ mod tests {
         assert_eq!(resource_key(&rebound).expect("rebound resource"), key);
         set_state(&key, "runtime-task", State::Unknown);
         let runtime = RuntimeHandle {
+            session_ref: None,
+            recovery_warnings: Vec::new(),
             runtime_id: "runtime-task".to_string(),
             runtime_binding: "unused".to_string(),
             agent_name: "echo".to_string(),
@@ -939,7 +1214,9 @@ mod tests {
         };
         assert!(claim(&runtime, false).is_err());
         assert_eq!(
-            claim(&runtime, true).expect("explicit stop of unknown runtime"),
+            claim(&runtime, true)
+                .expect("explicit stop of unknown runtime")
+                .map(|(key, _)| key),
             Some(key.clone())
         );
         assert!(claim(&runtime, false).is_err());
@@ -954,6 +1231,8 @@ mod tests {
         set_state(&key, "runtime-two", State::Active);
 
         let runtime = |runtime_id: &str| RuntimeHandle {
+            session_ref: None,
+            recovery_warnings: Vec::new(),
             runtime_id: runtime_id.to_string(),
             runtime_binding: "unused".to_string(),
             agent_name: "echo".to_string(),
@@ -965,16 +1244,69 @@ mod tests {
         };
 
         assert_eq!(
-            claim(&runtime("runtime-one"), false).expect("first runtime claim"),
+            claim(&runtime("runtime-one"), false)
+                .expect("first runtime claim")
+                .map(|(key, _)| key),
             Some(key.clone())
         );
         assert_eq!(
-            claim(&runtime("runtime-two"), false).expect("second runtime claim"),
+            claim(&runtime("runtime-two"), false)
+                .expect("second runtime claim")
+                .map(|(key, _)| key),
             Some(key.clone())
         );
         set_state(&key, "runtime-one", State::Active);
         set_state(&key, "runtime-two", State::Active);
         BINDINGS.lock().expect("bindings").remove(&key);
+    }
+
+    #[test]
+    fn busy_stop_preserves_an_in_flight_invocation() {
+        let environment = environment();
+        let key = resource_key(&environment).unwrap();
+        let runtime: RuntimeHandle = serde_json::from_value(serde_json::json!({
+            "runtime_id": "busy-runtime", "runtime_binding": "unused",
+            "agent_name": "echo", "harness": "echo", "adapter_kind": "python",
+            "environment": environment
+        }))
+        .unwrap();
+        set_state(&key, &runtime.runtime_id, State::Invoking);
+        let error = claim(&runtime, true).expect_err("an in-flight invocation cannot be stopped");
+        assert!(
+            matches!(error, FabricError::AdapterLifecycleOperation {code, ..} if code == "runtime_busy")
+        );
+        assert!(BINDINGS.lock().unwrap()[&key][&runtime.runtime_id].state == State::Invoking);
+        set_state(&key, &runtime.runtime_id, State::Active);
+        assert!(claim(&runtime, false).is_ok());
+        BINDINGS.lock().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn guest_busy_stop_preserves_only_confirmed_no_effect_state() {
+        for effects in ["none", "unknown"] {
+            for previous in [State::Active, State::Unknown] {
+                let environment = environment();
+                let key = resource_key(&environment).unwrap();
+                let runtime: RuntimeHandle = serde_json::from_value(serde_json::json!({
+                    "runtime_id": "busy-runtime", "runtime_binding": "unused",
+                    "agent_name": "echo", "harness": "echo", "adapter_kind": "python",
+                    "environment": environment
+                }))
+                .unwrap();
+                set_state(&key, &runtime.runtime_id, previous);
+                let response: TaskCommandResponse = serde_json::from_value(serde_json::json!({
+                    "status": "rejected", "error": {"code": "runtime_busy", "stage": "stop", "effects": effects}
+                })).unwrap();
+                assert!(stop_with_command(&runtime, |_| Ok(response)).is_err());
+                let expected = if effects == "none" {
+                    previous
+                } else {
+                    State::Unknown
+                };
+                assert!(BINDINGS.lock().unwrap()[&key][&runtime.runtime_id].state == expected);
+                BINDINGS.lock().unwrap().remove(&key);
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,8 @@
 ---
-title: "Use the LangChain Deep Agents Adapter"
-description: "Install and configure the NeMo Fabric harness integration for LangChain Deep Agents."
+title: Use the LangChain Deep Agents Adapter
+description: Install and configure the NeMo Fabric harness integration for LangChain
+  Deep Agents.
+slug: /integrations/harness-integrations/lang-chain-deep-agents
 ---
 {/* SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: Apache-2.0 */}
@@ -98,6 +100,12 @@ support that value. This setting requires an OpenAI-compatible provider, and
 the endpoint must support the selected value. Omit the setting to preserve the
 model default. Subagents inherit the setting when they inherit the main model;
 a subagent with its own `model` override uses that model's defaults.
+
+MCP-reported tool errors (`ToolException`) and argument validation failures return error tool messages to the model rather than aborting the invocation. Local argument-validation feedback includes field paths and reasons, such as `command: Field required`, without dumping argument payloads. The model can then correct a call. The adapter does not automatically retry or replay commands, and other exceptions still propagate.
+
+The runtime starts even when some configured MCP servers are unavailable. A server that cannot be reached, or that does not list its tools within 60 seconds, is skipped, and the agent starts with the tools of the remaining servers. Each result from that runtime lists the skipped servers under `output.mcp.unavailable_servers`, with the server `name`, `transport`, `reason` (`failed`, `timed_out` or `authentication_required`) and `error_type`. The adapter also writes a warning to standard error. Error messages are not reported, because they can contain URLs, headers or other credentials. Discovery runs again on every runtime start, so a new runtime picks up a server that has recovered. Invalid server configuration, such as an unsupported transport or authentication mode, still fails startup.
+
+MCP servers on `sse` or `streamable-http` can use `service_account` authentication (OAuth 2.0 client credentials). The adapter requests a token from `token_url` with the client secret read from the variable named by `client_secret_env`, sends it as a bearer token with each MCP request, and renews it before it expires. If the MCP server answers `401`, the adapter requests a new token and retries the request once. Tokens are kept in memory only. Startup fails for a `stdio` or `websocket` server, if the secret variable is unset, if `token_url` or the server `url` is not `https` (plain `http` is accepted only for a loopback host), or if the server also sets an `Authorization` custom header. A server is skipped and reported with reason `authentication_required` when its token endpoint rejects the client credentials (HTTP `400` or `401`), or when the MCP server still answers `401` after the token is renewed. Any MCP server that answers `401` during discovery, with or without `authentication`, is reported the same way. A token endpoint that cannot be reached, answers with another error status such as `5xx`, or returns no access token gives reason `failed`. The `local_shell` backend does not receive the secret variable. For servers that also need a second token in their own header, add it with `custom_headers` and a `${NAME}` reference; the adapter sends it unchanged with each request and does not renew it. Deep Agents does not support `oauth2` authentication.
 
 Use normalized `FabricConfig` fields to configure the model, workspace, skills,
 MCP servers, replacement system instructions, blocked tools, and telemetry.
@@ -217,10 +225,70 @@ access to host files.
 asynchronous subagents. A declarative subagent requires `name`, `description`,
 and `system_prompt`. An asynchronous subagent requires `name`, `description`,
 and `graph_id`. Refer to the adapter guide for the supported optional fields.
-Python middleware, permission objects, Python tool objects, and precompiled
-subagents cannot cross the JSON configuration boundary. NeMo Fabric rejects an
+Permission objects and precompiled subagents cannot cross the JSON
+configuration boundary. NeMo Fabric rejects an
 asynchronous subagent when `tools.enabled` or `tools.blocked` is configured
 because a local tools policy cannot gate remote tools.
+
+### Add Custom Python Tools and Middleware
+
+The configuration names custom LangChain code that is already installed in the
+adapter environment, as `package.module:attribute`. The adapter imports it when
+the runtime starts; NeMo Fabric never fetches or installs it.
+
+```python
+from nemo_fabric import HarnessConfig, ToolDefinitionConfig, ToolsConfig
+
+tools = ToolsConfig(
+    definitions={
+        "convert_units": ToolDefinitionConfig(
+            kind="python", ref="acme_agent_ext.tools:convert_units"
+        ),
+        "erp_lookup": ToolDefinitionConfig(
+            kind="python",
+            ref="acme_agent_ext.tools:ErpLookup",
+            settings={"endpoint": "https://erp.example.com/api"},
+        ),
+    },
+)
+harness = HarnessConfig(
+    adapter_id="nvidia.fabric.langchain.deepagents",
+    settings={
+        "deepagents": {
+            "middleware": [
+                {
+                    "ref": "acme_agent_ext.middleware:DateContext",
+                    "settings": {"timezone": "Europe/Berlin"},
+                }
+            ]
+        }
+    },
+)
+```
+
+A tool `ref` names a LangChain `BaseTool` instance, such as a `@tool`
+function, or a `BaseTool` subclass that the adapter constructs with `settings`.
+A middleware `ref` names a LangChain `AgentMiddleware` subclass. The adapter
+rejects any other object without calling it. Each tool's name must equal its
+definition key, so `tools.enabled` and `tools.blocked` apply to it. Custom
+middleware runs on the main agent before NeMo Relay. The NeMo Fabric tool
+policy checks each tool call both before and after it, and custom middleware
+must implement the async hooks it wraps, such as
+`awrap_model_call`. Planning checks the shape of each entry; a missing package
+or attribute fails when the runtime starts. Refer to the adapter guide for the
+complete rules.
+
+## Skills
+
+Configure skills with `skills.paths` or `skills.directories`. Skills load whether or not they are inside the workspace, and also without a workspace. Refer to [Configure Skills](./skills.mdx) for the shared rules.
+
+- Each entry is one Deep Agents `skills` source, in list order. Deep Agents loads the source's immediate child folders that hold a `SKILL.md` with `name` and `description` in its front matter.
+- The adapter routes each entry's skills into the Deep Agents backend at the path of the folder that holds them. File tools read and write the skills in place, and `local_shell` commands can run skill scripts at the same paths. Nothing is copied, and the mount decides whether the agent can change a skill.
+- A `paths` entry that holds `SKILL.md` is one skill. Any other folder is a folder of skills. An absolute `paths` entry that exists only under the workspace, such as `/.agents/skills`, names that workspace folder and loads like any other entry.
+- `skills.duplicates` accepts `reject`, `first_wins`, and `last_wins`. When it is left out, the copy from the later entry loads, as in Deep Agents.
+- Deep Agents ships no bundled skills, so planning rejects `skills.bundled`.
+- A missing or invalid entry, or two skills with the same name under `reject`, fails startup with `deepagents_skill_not_found` or `deepagents_skill_invalid` and names the field.
+- Each result reports the loaded skills under `output.skills`, with any skipped candidates, empty entries, and duplicates.
 
 ## Understand the Runtime Lifecycle
 

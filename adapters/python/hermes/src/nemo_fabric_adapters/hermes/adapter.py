@@ -11,15 +11,20 @@ surface and invokes the installed Hermes runtime.
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import logging
 import os
+import shutil
 import sys
-from contextlib import redirect_stdout
+import tempfile
+from collections.abc import Callable
+from contextlib import AbstractContextManager, redirect_stdout
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, TypeVar
 
 import nemo_fabric_adapters.common.utils as common_utils
 from nemo_fabric_adapter_contract.models import AgentConfig
@@ -30,14 +35,20 @@ from nemo_fabric_adapter_contract.models import AgentRunResult
 from nemo_fabric_adapter_contract.models import AgentRunStatus
 from nemo_fabric_adapter_contract.models import RuntimeContext
 from nemo_fabric_adapters.common import instructions as common_instructions
+from nemo_fabric_adapters.hermes import sessions
 from nemo_fabric_adapters.common import lifecycle
+from nemo_fabric_adapters.common import mcp_availability
 from nemo_fabric_adapters.hermes import configuration
+from nemo_fabric_adapters.hermes import interfaces
+from nemo_fabric_adapters.hermes import plugins
+from nemo_fabric_adapters.hermes import skills
 from nemo_fabric_adapters.hermes import telemetry
 
 # Default agent loop budget when FabricConfig.runtime.max_turns is unset.
 # The actual internal hermes default  as of v0.21 is `sys.maxsize`
-DEFAULT_MAX_ITERATIONS: int = 90
+DEFAULT_MAX_ITERATIONS: int = configuration.DEFAULT_MAX_ITERATIONS
 LOGGER = logging.getLogger(__name__)
+T = TypeVar("T")
 hermes_mcp_server_config = configuration.hermes_mcp_server_config
 
 
@@ -47,11 +58,117 @@ def main() -> None:
     lifecycle.serve(HermesRuntime, config_loader=AgentConfig.from_mapping)
 
 
+# How long to wait for MCP servers to reconnect and list their tools after an
+# interactive sign-in.
+MCP_RECONNECT_WAIT_SECONDS = 60.0
+MCP_RECONNECT_POLL_SECONDS = 0.25
+
+
+class _ProbeMcpServer(Protocol):
+    def __call__(
+        self, name: str, config: dict[str, Any], *, connect_timeout: float
+    ) -> list[tuple[str, str]]: ...
+
+
+class _RefreshAgentMcpTools(Protocol):
+    def __call__(self, agent: Any, *, quiet_mode: bool) -> set[str]: ...
+
+
+@dataclass(frozen=True)
+class _HermesMcpOAuthApi:
+    server_ready: Callable[[str], bool] | None
+    discover_mcp_tools: Callable[[], list[str]]
+    force_interactive_oauth: Callable[[], AbstractContextManager[None]]
+    get_mcp_status: Callable[[], list[dict[str, Any]]]
+    login_connect_timeout: Callable[[dict[str, Any]], float] | None
+    probe_server: _ProbeMcpServer | None
+    reconnect_server: Callable[[str], bool] | None
+    refresh_agent_mcp_tools: _RefreshAgentMcpTools
+
+
+def _hermes_mcp_oauth_api() -> _HermesMcpOAuthApi:
+    """Resolve the Hermes MCP functions used for interactive OAuth sign-in.
+
+    Hermes moved these out of ``tools.mcp_tool`` into separate modules; the
+    older layout is still accepted. ``probe_server`` is ``None`` on Hermes
+    versions without the interactive login probe, which then fall back to an
+    interactive discovery pass.
+    """
+
+    from tools.mcp_oauth import force_interactive_oauth
+
+    try:
+        from tools.mcp_tool_discovery import discover_mcp_tools
+        from tools.mcp_tool_discovery import get_mcp_status
+    except ModuleNotFoundError as error:
+        if error.name != "tools.mcp_tool_discovery":
+            raise
+        from tools.mcp_tool import discover_mcp_tools
+        from tools.mcp_tool import get_mcp_status
+    try:
+        from tools.mcp_tool_agent import refresh_agent_mcp_tools
+    except ModuleNotFoundError as error:
+        if error.name != "tools.mcp_tool_agent":
+            raise
+        from tools.mcp_tool import refresh_agent_mcp_tools
+    try:
+        # Hermes's own ``hermes mcp login`` and dashboard sign-in use these.
+        from hermes_cli.mcp_config import _probe_single_server as probe_server
+        from tools.mcp_oauth import login_connect_timeout
+        from tools.mcp_tool_loop import reconnect_mcp_server as reconnect_server
+    except ImportError:
+        probe_server = login_connect_timeout = reconnect_server = None
+    return _HermesMcpOAuthApi(
+        server_ready=_hermes_server_ready_check(),
+        discover_mcp_tools=discover_mcp_tools,
+        force_interactive_oauth=force_interactive_oauth,
+        get_mcp_status=get_mcp_status,
+        login_connect_timeout=login_connect_timeout,
+        probe_server=probe_server,
+        reconnect_server=reconnect_server,
+        refresh_agent_mcp_tools=refresh_agent_mcp_tools,
+    )
+
+
+def _hermes_server_ready_check() -> Callable[[str], bool] | None:
+    """Return a check for whether Hermes finished connecting a server and listing its tools.
+
+    Hermes reports a server as connected before it lists the server's tools, and
+    sets the server's ``_ready`` event only after tool discovery completes. This
+    reads that event through the same registry Hermes's ``reconnect_mcp_server``
+    uses. Returns ``None`` when this Hermes does not expose it.
+    """
+
+    try:
+        import tools.mcp_tool as core
+        from tools.mcp_tool_scope import _resolve_server_key
+    except ImportError:
+        return None
+    if not all(hasattr(core, name) for name in ("_lock", "_servers")):
+        return None
+
+    def server_ready(name: str) -> bool:
+        with core._lock:
+            server = core._servers.get(_resolve_server_key(name))
+        ready = getattr(server, "_ready", None)
+        return (
+            server is not None
+            and getattr(server, "session", None) is not None
+            and ready is not None
+            and ready.is_set()
+        )
+
+    return server_ready
+
+
 class HermesRuntime:
-    """One Hermes agent and session database owned by a Fabric runtime."""
+    """SDK and native Hermes execution owned by one Fabric runtime."""
 
     def __init__(self) -> None:
+        """Create an unstarted runtime with no Hermes agent."""
         self._started = False
+        self._sdk_enabled = True
+        self._owns_mcp = False
         self._stopping = False
         self._health_lock = asyncio.Lock()
         self._health_task: asyncio.Task[Any] | None = None
@@ -64,14 +181,29 @@ class HermesRuntime:
         self._hermes_config: dict[str, Any] = {}
         self._enabled_toolsets: list[str] | None = None
         self._mcp_authentication_checked = False
+        self._mcp_unavailable: list[dict[str, str]] = []
+        self._skills_report: dict[str, Any] | None = None
+        # The staged bundled-skill folder, and HERMES_BUNDLED_SKILLS before
+        # this runtime set it (None when unset); see _stage_bundled_skills.
+        self._bundled_stage: Path | None = None
+        self._bundled_env: str | None = None
         self._conversation_history: list[dict[str, Any]] | None = None
+        self._native_session: sessions.NativeSession | None = None
         self._session_db: Any = None
         self._agent: Any = None
         self._relay_plugin_config: dict[str, Any] | None = None
         self._relay_plugin_config_path: Path | None = None
         self._active_invoke_task: asyncio.Task[tuple[dict[str, Any], str]] | None = None
+        self._interfaces = interfaces.InterfaceChildren()
+        self._mounted_plugin_links: list[Path] = []
 
-    async def start(self, payload: dict[str, Any]) -> None:
+    async def start(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Apply shared configuration and start the selected SDK/native backends.
+
+        SDK execution remains enabled by default. A native-only runtime skips
+        SDK agent, database, and MCP initialization; failed startup cleans up
+        any resources already created.
+        """
         if self._started:
             raise lifecycle.LifecycleError(
                 "hermes_runtime_already_started",
@@ -79,6 +211,9 @@ class HermesRuntime:
             )
 
         self._stopping = False
+        # startup_timeout_seconds bounds all of start, so Fabric's start limit
+        # can't expire first.
+        started_at = asyncio.get_running_loop().time()
         try:
             agent_config = payload.get("config")
             if not isinstance(agent_config, AgentConfig):
@@ -102,17 +237,43 @@ class HermesRuntime:
                 telemetry.validate_hermes_relay_compatibility()
             self._agent_config = agent_config
             self._settings = configuration._settings(agent_config)
+            interface_ports = interfaces.interface_ports(self._settings)
+            self._sdk_enabled = self._settings.get("sdk", {}).get("enabled", True)
+            if runtime_context.session_ref is not None and not self._sdk_enabled:
+                raise lifecycle.LifecycleError(
+                    "session_resume_unsupported",
+                    "SessionRef resume requires the Hermes SDK backend",
+                )
+            if not self._sdk_enabled and not interface_ports:
+                raise lifecycle.LifecycleError(
+                    "hermes_no_execution_path",
+                    "Enable the Hermes SDK or at least one native interface",
+                )
             model_config = configuration._selected_model(agent_config)
             self._model_config = model_config
             self._runtime_id = runtime_context.runtime_id
-            self._hermes_home = (
-                _artifact_root(runtime_context, common_utils.base_dir(payload))
-                / ".fabric"
-                / "hermes"
-                / "runtimes"
-                / runtime_context.runtime_id
+            self._hermes_home = _hermes_home(
+                runtime_context, common_utils.base_dir(payload)
             )
             self._hermes_home.mkdir(parents=True, exist_ok=True)
+            # Agent-installed plugins aren't supported: their environment
+            # would take over this process at the Hermes import.
+            plugins.check_no_agent_installs(self._hermes_home)
+            # An abruptly ended runtime can leave credentials and attachment
+            # records in a kept Hermes home.
+            token_path = self._hermes_home / "interfaces" / "api.token"
+            try:
+                for name in ("tui.json", "tui.token", "api.token", "agent-config.json"):
+                    token_path.with_name(name).unlink(missing_ok=True)
+            except OSError as error:
+                raise lifecycle.LifecycleError(
+                    "hermes_interface_cleanup_failed",
+                    "Hermes interface files could not be removed",
+                ) from error
+            if interface_ports:
+                # Refuse before Hermes's setup, whose MCP discovery can take
+                # minutes and outlast the caller's start deadline.
+                interfaces.require_supported_platform()
             os.environ["HOME"] = str(self._hermes_home)
             os.environ["HERMES_HOME"] = str(self._hermes_home)
             os.environ.setdefault("HERMES_YOLO_MODE", "1")
@@ -122,6 +283,51 @@ class HermesRuntime:
             os.environ.setdefault(
                 "TERMINAL_TIMEOUT",
                 str(self._settings.get("terminal_timeout", 60)),
+            )
+
+            # Check skills.directories and the bundled-skill names where the
+            # task's folders are mounted, before anything starts.
+            skill_plan = skills.plan_skills(
+                agent_config,
+                base_dir=common_utils.base_dir(payload),
+                hermes_home=self._hermes_home,
+            )
+            # Finish the manifest update of an earlier start that removed a
+            # copy and then failed, before anything reads the manifest.
+            try:
+                await _run_to_completion(
+                    skills.finish_pending_removals, self._hermes_home
+                )
+            except OSError as error:
+                record = self._hermes_home / "skills" / skills.PENDING_MANIFEST
+                raise lifecycle.LifecycleError(
+                    "hermes_skill_invalid",
+                    "The Hermes home's bundled manifest could not be updated for "
+                    "a copy removed at an earlier start",
+                    metadata={
+                        "field": "skills.bundled",
+                        "reason": "excluded_bundled_skill_not_removed",
+                        "paths": [str(record)],
+                    },
+                ) from error
+            # A kept home can hold Hermes's earlier copy of a left-out bundled
+            # skill; a changed one fails start here.
+            skill_plan.stale_copies = await asyncio.to_thread(
+                skills.excluded_copies, skill_plan, self._hermes_home
+            )
+
+            # Check plugins.external before anything starts; link them into the
+            # home before any Hermes discovery reads it.
+            mounted_plugins = plugins.plan_mounted(
+                self._settings, common_utils.base_dir(payload)
+            )
+            # Owned before staging, so stop removes them after a cancelled start.
+            self._mounted_plugin_links = []
+            await _run_to_completion(
+                plugins.stage_mounted,
+                mounted_plugins,
+                self._hermes_home,
+                self._mounted_plugin_links,
             )
 
             if relay_enabled:
@@ -145,85 +351,155 @@ class HermesRuntime:
                 # Workspace belongs to the per-runtime context, not AgentConfig.
                 workspace=str(runtime_context.environment.workspace or "."),
                 relay_enabled=relay_enabled,
+                interfaces=interface_ports,
+                skill_plan=skill_plan,
             )
+            if skill_plan.structured:
+                # Before the agent or any interface reads its skills. The
+                # interfaces inherit HERMES_BUNDLED_SKILLS through the
+                # environment below, so their own sync reads the same folder.
+                if skill_plan.excluded_bundled:
+                    await self._stage_bundled_skills(skill_plan)
+                if interface_ports:
+                    # Each interface process runs Hermes's bundled sync at
+                    # start, after this report. Run the same sync first, so
+                    # the report observes what the interfaces load; their
+                    # sync then finds nothing to copy.
+                    skill_plan.sync = True
+                self._skills_report = await _prepare_skills(
+                    skill_plan, self._hermes_home
+                )
             api_key_env = configuration._api_key_env(model_config)
             api_key = os.environ.get(api_key_env)
             if not api_key:
                 raise RuntimeError(f"{api_key_env} is required for Hermes mode")
 
-            from hermes_cli.config import load_config
-            from hermes_cli.plugins import discover_plugins
-            from hermes_state import SessionDB
-            from run_agent import AIAgent
+            if self._sdk_enabled:
+                from hermes_cli.config import load_config
+                from hermes_cli.plugins import discover_plugins
+                from hermes_state import SessionDB
+                from run_agent import AIAgent
 
-            with redirect_stdout(StringIO()):
-                if relay_enabled:
-                    common_utils.reject_ambient_relay_plugin_config()
-                discover_plugins(force=True)
-                loaded_hermes_config = load_config()
-                # Hermes 0.12+ no longer discovers MCP tools as an import side effect
-                # (#16856). Fabric is a Hermes host: discover after config.yaml exists
-                # and before AIAgent resolves mcp-* toolsets.
-                # discover_mcp_tools uses a blocking 120s wait, wrapping it in
-                # asyncio.to_thread to avoid blocking the loop.
-                if self._hermes_config.get("mcp_servers"):
-                    try:
-                        from tools.mcp_tool_discovery import discover_mcp_tools
-                    except ModuleNotFoundError as error:
-                        if error.name != "tools.mcp_tool_discovery":
-                            raise
-                        from tools.mcp_tool import discover_mcp_tools
+                with redirect_stdout(StringIO()):
+                    if relay_enabled:
+                        common_utils.reject_ambient_relay_plugin_config()
+                    discover_plugins(force=True)
+                    # Before MCP discovery, which can take minutes.
+                    plugins.check_loaded_plugins(self._settings)
+                    loaded_hermes_config = load_config()
+                    # Hermes 0.12+ no longer discovers MCP tools as an import side effect
+                    # (#16856). Fabric is a Hermes host: discover after config.yaml exists
+                    # and before AIAgent resolves mcp-* toolsets.
+                    # discover_mcp_tools uses a blocking 120s wait, wrapping it in
+                    # asyncio.to_thread to avoid blocking the loop.
+                    if self._hermes_config.get("mcp_servers"):
+                        self._owns_mcp = True
+                        try:
+                            from tools.mcp_tool_discovery import discover_mcp_tools
+                        except ModuleNotFoundError as error:
+                            if error.name != "tools.mcp_tool_discovery":
+                                raise
+                            from tools.mcp_tool import discover_mcp_tools
 
-                    await asyncio.to_thread(discover_mcp_tools)
+                        await asyncio.to_thread(discover_mcp_tools)
+                        await self._refresh_unavailable_mcp_servers()
 
-                self._enabled_toolsets = configuration.resolve_hermes_toolsets(
-                    agent_config, loaded_hermes_config
+                    self._enabled_toolsets = configuration.resolve_hermes_toolsets(
+                        agent_config, loaded_hermes_config
+                    )
+                    if (
+                        runtime_context.session_ref is not None
+                        and not (self._hermes_home / "state.db").is_file()
+                    ):
+                        raise lifecycle.LifecycleError(
+                            "session_not_found",
+                            "Native session database was not found in retained storage",
+                        )
+                    self._session_db = SessionDB()
+                    self._native_session = sessions.open_session(
+                        self._session_db, runtime_context
+                    )
+                    self._conversation_history = (
+                        self._native_session.history if self._native_session else None
+                    )
+                    self._agent = AIAgent(
+                        **filter_supported_kwargs(
+                            AIAgent,
+                            base_url=model_config.base_url,
+                            api_key=api_key,
+                            provider=model_config.provider,
+                            model=model_config.model,
+                            **configuration.agent_behavior_kwargs(
+                                agent_config, self._enabled_toolsets
+                            ),
+                            quiet_mode=True,
+                            skip_context_files=True,
+                            skip_memory=True,
+                            platform="fabric",
+                            session_id=self._native_session.native_id
+                            if self._native_session
+                            else self._runtime_id,
+                            session_db=self._session_db,
+                        )
+                    )
+            elif plugins.configured(self._settings):
+                # The interfaces discover plugins in their own processes;
+                # discover here too, so a missing plugin fails start.
+                from hermes_cli.plugins import discover_plugins
+
+                with redirect_stdout(StringIO()):
+                    discover_plugins(force=True)
+                plugins.check_loaded_plugins(self._settings)
+            if interface_ports:
+                if "api" in interface_ports:
+                    from hermes_cli.profile_channels import platform_ids
+
+                    # This gateway serves the managed API, not ambient chat bots.
+                    # Explicit disables beat Hermes's credential-based enablement.
+                    self._hermes_config["platforms"] = {
+                        name: {"enabled": False}
+                        for name in platform_ids(self._hermes_home)
+                        if name != "api_server"
+                    }
+                    self._hermes_config["gateway"] = {"multiplex_profiles": False}
+                    self._hermes_config_path.write_text(
+                        common_utils.dump_yaml(self._hermes_config), encoding="utf-8"
+                    )
+                environment = dict(os.environ)
+                if (
+                    str(model_config.provider or "").lower() == "openai"
+                    and not model_config.base_url
+                ):
+                    # An ambient endpoint must not redirect the configured key.
+                    environment.pop("OPENAI_BASE_URL", None)
+                provider_key_env = configuration.PROVIDER_DEFAULT_API_KEY_ENV.get(
+                    str(model_config.provider or "").lower()
                 )
-                self._session_db = SessionDB()
-                self._conversation_history = None
-                max_iterations = configuration._max_turns(agent_config)
-                if max_iterations is None:
-                    max_iterations = DEFAULT_MAX_ITERATIONS
-                temperature = model_config.temperature
-                top_p = model_config.top_p
-                request_overrides = {
-                    name: value
-                    for name, value in (
-                        ("temperature", temperature),
-                        ("top_p", top_p),
-                    )
-                    if value is not None
-                }
-                self._agent = AIAgent(
-                    **filter_supported_kwargs(
-                        AIAgent,
-                        base_url=model_config.base_url,
-                        api_key=api_key,
-                        provider=model_config.provider,
-                        model=model_config.model,
-                        max_iterations=int(max_iterations),
-                        enabled_toolsets=self._enabled_toolsets,
-                        disabled_toolsets=configuration.disabled_toolsets(agent_config)
-                        or None,
-                        quiet_mode=True,
-                        skip_context_files=True,
-                        skip_memory=True,
-                        save_trajectories=bool(
-                            self._settings.get("save_trajectories", False)
-                        ),
-                        max_tokens=model_config.max_tokens
-                        or self._settings.get("max_tokens", 512),
-                        request_overrides=request_overrides or None,
-                        reasoning_config=self._settings.get(
-                            "reasoning_config", {"effort": "none"}
-                        ),
-                        platform="fabric",
-                        session_id=self._runtime_id,
-                        session_db=self._session_db,
-                    )
+                if provider_key_env:
+                    # Hermes's own processes read a provider's key from its
+                    # default variable, not from api_key_env.
+                    environment[provider_key_env] = api_key
+                await self._interfaces.start(
+                    interface_ports,
+                    hermes_home=self._hermes_home,
+                    token_path=token_path,
+                    timeout=max(
+                        interfaces.startup_timeout(self._settings)
+                        - (asyncio.get_running_loop().time() - started_at),
+                        0.0,
+                    ),
+                    environment=environment,
+                    agent_config=agent_config,
+                    workspace=str(runtime_context.environment.workspace or "."),
+                    terminal_enabled=self._settings.get("interfaces", {})
+                    .get("terminal", {})
+                    .get("enabled", True)
+                    if "terminal" in self._settings.get("interfaces", {})
+                    else False,
                 )
             self._agent_config = agent_config
             self._started = True
+            return self._native_session.start_output() if self._native_session else None
         except BaseException:
             await self.stop()
             raise
@@ -233,6 +509,20 @@ class HermesRuntime:
         request: AgentRunRequest,
         runtime_context: RuntimeContext,
     ) -> AgentRunResult:
+        """Invoke the embedded agent and return its normalized result.
+
+        Native-only runtimes reject SDK invocation without constructing an
+        agent. Enabled SDK runtimes retain their conversation between calls.
+        """
+        if self._started and not self._sdk_enabled:
+            return AgentRunResult(
+                status=AgentRunStatus.FAILED,
+                output=self._skills_output(),
+                error=AgentRunError(
+                    code="hermes_sdk_disabled",
+                    message="Embedded Hermes SDK execution is disabled; use an enabled native interface",
+                ),
+            )
         agent_config = self._agent_config
         model_config = self._model_config
         if (
@@ -251,6 +541,20 @@ class HermesRuntime:
                 "Hermes invocation does not match the active runtime",
             )
 
+        if self._native_session and self._native_session.recovery_required:
+            if not request.acknowledge_recovery:
+                return AgentRunResult(
+                    status=AgentRunStatus.FAILED,
+                    session_id=self._native_session.session_id,
+                    output=None,
+                    error=AgentRunError(
+                        code="session_recovery_required",
+                        message="Inspect the restored state and explicitly acknowledge recovery before a new invocation.",
+                        retryable=False,
+                    ),
+                )
+            self._native_session.recovery_required = False
+
         user_message = common_utils.normalize_user_input(request.input)
         instructions = agent_config.instructions
         system_prompt = (
@@ -262,17 +566,26 @@ class HermesRuntime:
         await self._authenticate_mcp_servers()
 
         def run_hermes_turn() -> tuple[dict[str, Any], str]:
+            native_session = self._native_session
+            completed = False
             if self._relay_plugin_config is not None:
                 common_utils.reject_ambient_relay_plugin_config()
             try:
-                return _invoke_hermes_turn(
+                result = _invoke_hermes_turn(
                     agent=self._agent,
                     system_prompt=system_prompt,
                     user_message=user_message,
                     conversation_history=self._conversation_history,
                     task_id=runtime_context.request_id,
                 )
+                if native_session:
+                    completed = native_session.finish_turn(
+                        str(self._agent.session_id), result[0]
+                    )
+                return result
             finally:
+                if native_session:
+                    native_session.recovery_required = not completed
                 if self._relay_plugin_config is not None:
                     # Hermes writes TOML-configured ATIF at its session-finalization
                     # boundary for every supported Relay version. Fabric defines
@@ -289,6 +602,8 @@ class HermesRuntime:
                 "hermes_invocation_in_progress",
                 "Hermes runtime already has an active invocation",
             )
+        if self._native_session:
+            self._native_session.begin_turn(runtime_context)
         invoke_task = asyncio.create_task(asyncio.to_thread(run_hermes_turn))
         self._active_invoke_task = invoke_task
 
@@ -307,6 +622,7 @@ class HermesRuntime:
         messages = result.get("messages") or []
         if isinstance(messages, list):
             self._conversation_history = messages
+        unavailable_mcp_servers = await self._refresh_unavailable_mcp_servers()
         reported_error = result.get("error")
         failed = (
             bool(result.get("failed"))
@@ -350,6 +666,10 @@ class HermesRuntime:
             output["relay_artifacts"] = common_utils.collect_relay_artifacts(
                 self._relay_plugin_config
             )
+        # Absent when every configured server is usable, so clean runs keep their shape.
+        if mcp := mcp_availability.output_block(unavailable_mcp_servers):
+            output["mcp"] = mcp
+        output.update(self._skills_output())
         error = None
         if failed:
             if isinstance(reported_error, dict):
@@ -374,10 +694,119 @@ class HermesRuntime:
                     message="Hermes did not complete the invocation",
                 )
         return AgentRunResult(
+            session_id=self._native_session.session_id
+            if self._native_session
+            else None,
             status=AgentRunStatus.FAILED if failed else AgentRunStatus.SUCCEEDED,
             output=output,
             error=error,
         )
+
+    async def _stage_bundled_skills(self, plan: skills.SkillPlan) -> None:
+        """Point Hermes's sync at a folder holding only the selected bundled skills.
+
+        Hermes's sync, the adapter's and each native interface's, copies the
+        skills in ``HERMES_BUNDLED_SKILLS`` into the home, so a left-out
+        bundled skill never reaches it. The folder lasts until stop, which
+        removes it and restores the variable.
+        """
+
+        self._bundled_env = os.environ.get(skills.BUNDLED_SKILLS_ENV)
+        stage = Path(tempfile.mkdtemp(prefix="nemo-fabric-hermes-bundled-"))
+        self._bundled_stage = stage
+        try:
+            await _run_to_completion(skills.stage_bundled, plan, stage)
+        except OSError as error:
+            raise lifecycle.LifecycleError(
+                "hermes_skill_invalid",
+                "Hermes's selected bundled skills could not be staged",
+                metadata={"field": plan.selection_field, "reason": "stage_failed"},
+            ) from error
+        os.environ[skills.BUNDLED_SKILLS_ENV] = str(stage)
+        if skills.bundled_dir().resolve() != stage.resolve():
+            # This Hermes doesn't read the variable, so its sync would copy
+            # the left-out skills; refuse rather than load them.
+            raise lifecycle.LifecycleError(
+                "hermes_skill_invalid",
+                "This Hermes release can't leave out bundled skills: its sync "
+                f"ignores {skills.BUNDLED_SKILLS_ENV}",
+                metadata={
+                    "field": plan.selection_field,
+                    "reason": "bundled_selection_unsupported",
+                },
+            )
+
+    def _restore_bundled_skills(self) -> None:
+        stage, self._bundled_stage = self._bundled_stage, None
+        if stage is None:
+            return
+        if self._bundled_env is None:
+            os.environ.pop(skills.BUNDLED_SKILLS_ENV, None)
+        else:
+            os.environ[skills.BUNDLED_SKILLS_ENV] = self._bundled_env
+        self._bundled_env = None
+        shutil.rmtree(stage, ignore_errors=True)
+
+    def _skills_output(self) -> dict[str, Any]:
+        """Return ``{"skills": report}`` for a run result, or nothing.
+
+        Present only with skills.directories or skills.bundled. Each result
+        gets its own copy of the report.
+        """
+
+        if not self._skills_report:
+            return {}
+        return {"skills": copy.deepcopy(self._skills_report)}
+
+    async def _refresh_unavailable_mcp_servers(self) -> list[dict[str, str]]:
+        """Read Hermes's current status of the configured MCP servers.
+
+        Hermes keeps running when a server fails to connect, so this reports
+        its current state: a server that has since connected is no longer
+        reported. Hermes records why a connect failed
+        only as a message, which is never reported, so every failure is
+        ``failed``. Servers that are still connecting, or that Hermes has not
+        attempted yet, are not reported.
+        """
+
+        configured = self._hermes_config.get("mcp_servers") or {}
+        agent_config = self._agent_config
+        if not configured or agent_config is None or agent_config.mcp is None:
+            self._mcp_unavailable = []
+            return []
+
+        try:
+            try:
+                from tools.mcp_tool_discovery import get_mcp_status
+            except ModuleNotFoundError as error:
+                if error.name != "tools.mcp_tool_discovery":
+                    raise
+                from tools.mcp_tool import get_mcp_status
+
+            statuses = await asyncio.to_thread(get_mcp_status, configured)
+        except Exception:
+            # The report is diagnostic: omit it rather than fail start or a turn.
+            LOGGER.warning("Hermes MCP server status could not be observed")
+            self._mcp_unavailable = []
+            return []
+        servers = agent_config.mcp.servers
+        unavailable = [
+            mcp_availability.unavailable_server(
+                name,
+                servers[name].transport.strip().lower(),
+                mcp_availability.FAILED,
+            )
+            for status in statuses
+            if status.get("status") == "failed"
+            and (name := status.get("name")) in servers
+        ]
+        reported = {entry["name"] for entry in self._mcp_unavailable}
+        mcp_availability.warn(
+            "Hermes",
+            [entry for entry in unavailable if entry["name"] not in reported],
+        )
+        self._mcp_unavailable = unavailable
+        return unavailable
 
     async def _authenticate_mcp_servers(self) -> None:
         if self._mcp_authentication_checked:
@@ -392,22 +821,26 @@ class HermesRuntime:
             self._mcp_authentication_checked = True
             return
 
-        from tools.mcp_oauth import force_interactive_oauth
-        from tools.mcp_tool import (
-            discover_mcp_tools,
-            get_mcp_status,
-            refresh_agent_mcp_tools,
-        )
+        api = _hermes_mcp_oauth_api()
+        servers = self._hermes_config.get("mcp_servers") or {}
 
         statuses = {
-            status["name"]: status for status in await asyncio.to_thread(get_mcp_status)
+            status["name"]: status
+            for status in await asyncio.to_thread(api.get_mcp_status)
         }
         disconnected = {
             name
             for name in oauth_server_names
             if not statuses.get(name, {}).get("connected")
         }
-        if disconnected:
+        # A connected server may still be listing its tools, for example after an
+        # earlier invocation timed out waiting for it; wait for it as well.
+        discovering = set()
+        if api.server_ready is not None:
+            for name in oauth_server_names - disconnected:
+                if not await asyncio.to_thread(api.server_ready, name):
+                    discovering.add(name)
+        if disconnected or discovering:
 
             def authenticate() -> None:
                 lifecycle_stdin = sys.stdin
@@ -417,29 +850,40 @@ class HermesRuntime:
                     # stdin carries lifecycle messages, so give only that fallback
                     # an immediate EOF while the loopback callback remains active.
                     sys.stdin = StringIO()
-                    with redirect_stdout(StringIO()), force_interactive_oauth():
-                        discover_mcp_tools()
+                    with redirect_stdout(StringIO()), api.force_interactive_oauth():
+                        if api.probe_server is None:
+                            api.discover_mcp_tools()
+                            return
+                        assert api.login_connect_timeout is not None
+                        assert api.reconnect_server is not None
+                        # Same steps as Hermes's own ``hermes mcp login``: an
+                        # interactive probe stores the tokens, then the parked
+                        # server reconnects with them.
+                        for name in sorted(disconnected):
+                            config = servers[name]
+                            api.probe_server(
+                                name,
+                                config,
+                                connect_timeout=api.login_connect_timeout(config),
+                            )
+                            api.reconnect_server(name)
+                        api.discover_mcp_tools()
                 finally:
                     sys.stdin = lifecycle_stdin
 
-            try:
-                await asyncio.to_thread(authenticate)
-            except Exception as error:
-                raise lifecycle.LifecycleError(
-                    "hermes_mcp_authentication_failed",
-                    "Hermes could not authenticate the configured MCP servers",
-                    metadata={"servers": sorted(disconnected)},
-                ) from error
+            if disconnected:
+                try:
+                    await asyncio.to_thread(authenticate)
+                except Exception as error:
+                    raise lifecycle.LifecycleError(
+                        "hermes_mcp_authentication_failed",
+                        "Hermes could not authenticate the configured MCP servers",
+                        metadata={"servers": sorted(disconnected)},
+                    ) from error
 
-            statuses = {
-                status["name"]: status
-                for status in await asyncio.to_thread(get_mcp_status)
-            }
-            disconnected = {
-                name
-                for name in oauth_server_names
-                if not statuses.get(name, {}).get("connected")
-            }
+            disconnected = await self._wait_for_mcp_servers(
+                api, disconnected | discovering
+            )
             if disconnected:
                 raise lifecycle.LifecycleError(
                     "hermes_mcp_authentication_failed",
@@ -448,12 +892,48 @@ class HermesRuntime:
                 )
 
             await asyncio.to_thread(
-                refresh_agent_mcp_tools,
+                api.refresh_agent_mcp_tools,
                 self._agent,
                 quiet_mode=True,
             )
 
         self._mcp_authentication_checked = True
+
+    async def _wait_for_mcp_servers(
+        self, api: _HermesMcpOAuthApi, names: set[str]
+    ) -> set[str]:
+        """Return the servers not ready after a bounded wait.
+
+        A reconnect after sign-in runs on Hermes's MCP loop, and Hermes reports a
+        server as connected before it finishes listing the server's tools. A
+        server is ready once Hermes has finished tool discovery, which may find
+        no tools. Hermes versions without that signal cannot tell a server with
+        no tools from one still listing them, so a connected server is accepted
+        once it reports a tool or the wait ends.
+        """
+
+        deadline = asyncio.get_running_loop().time() + MCP_RECONNECT_WAIT_SECONDS
+        while True:
+            statuses = {
+                status["name"]: status
+                for status in await asyncio.to_thread(api.get_mcp_status)
+            }
+            pending = set()
+            without_tools = set()
+            for name in names:
+                status = statuses.get(name, {})
+                if not status.get("connected"):
+                    pending.add(name)
+                elif api.server_ready is not None:
+                    if not await asyncio.to_thread(api.server_ready, name):
+                        pending.add(name)
+                elif not status.get("tools"):
+                    without_tools.add(name)
+            if not pending and not without_tools:
+                return set()
+            if asyncio.get_running_loop().time() >= deadline:
+                return pending
+            await asyncio.sleep(MCP_RECONNECT_POLL_SECONDS)
 
     def _finalize_relay_session(self) -> None:
         if (
@@ -481,6 +961,35 @@ class HermesRuntime:
         self._relay_finalize_hook_invoked = False
 
     async def check(self, level: str) -> dict[str, Any]:
+        """Observe SDK health when enabled, otherwise the native backends."""
+        if (
+            self._sdk_enabled
+            or not self._started
+            or self._stopping
+            or level not in {"live", "active", "ready"}
+        ):
+            return await self._check_sdk(level)
+        ports = interfaces.interface_ports(self._settings)
+        if not ports:
+            return await self._check_sdk(level)
+        reason = await self._interfaces.check(level)
+        if self._stopping or not self._started:
+            reason = "observation_changed"
+        return {
+            "outcome": "passed" if reason is None else "failed",
+            "reason_code": reason,
+            "activity": "unknown",
+            "source": {
+                "live": "fabric.adapter.liveness",
+                "active": "fabric.adapter.interface",
+                "ready": "fabric.adapter.readiness",
+            }[level],
+            "observed_at": datetime.now(timezone.utc)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z"),
+        }
+
+    async def _check_sdk(self, level: str) -> dict[str, Any]:
         """Observe the owned Hermes session through its native diagnostic interface."""
         result: dict[str, Any] = {
             "outcome": "unknown",
@@ -593,9 +1102,19 @@ class HermesRuntime:
         return observed("passed", None)
 
     async def stop(self) -> None:
+        """Stop owned native processes and close resources created by the SDK.
+
+        Cleanup attempts every resource even after a failure, then reports
+        errors without closing parent MCP resources that this runtime never
+        initialized.
+        """
         self._stopping = True
         active_invoke_task = self._active_invoke_task
         errors: list[BaseException] = []
+        try:
+            await self._interfaces.stop()
+        except BaseException as error:
+            errors.append(error)
         if active_invoke_task is not None:
             try:
                 await asyncio.shield(active_invoke_task)
@@ -607,7 +1126,8 @@ class HermesRuntime:
 
         agent = self._agent
         session_db = self._session_db
-        had_mcp_servers = bool(self._hermes_config.get("mcp_servers"))
+        had_mcp_servers = self._owns_mcp
+        self._owns_mcp = False
         had_relay_plugin = self._relay_plugin_config_path is not None
         self._agent = None
         self._session_db = None
@@ -620,10 +1140,20 @@ class HermesRuntime:
         self._hermes_config = {}
         self._enabled_toolsets = None
         self._mcp_authentication_checked = False
+        self._mcp_unavailable = []
+        self._skills_report = None
         self._conversation_history = None
+        self._native_session = None
         self._relay_plugin_config = None
         self._relay_plugin_config_path = None
         self._started = False
+        # The native interfaces have stopped, so nothing reads the folder.
+        self._restore_bundled_skills()
+        mounted_plugin_links, self._mounted_plugin_links = (
+            self._mounted_plugin_links,
+            [],
+        )
+        plugins.remove_mounted(mounted_plugin_links)
 
         if had_relay_plugin:
             for name in telemetry.HERMES_RELAY_ENV_NAMES:
@@ -667,6 +1197,117 @@ class HermesRuntime:
             ) from errors[0]
 
 
+async def _run_to_completion(func: Callable[..., T], *args: Any) -> T:
+    """Run ``func`` in a thread and, if cancelled, wait for it before raising.
+
+    Cancelling the awaiting task doesn't stop the thread. Start's failure path
+    calls stop, which restores the bundled-skill environment and removes the
+    staged folder, and a later runtime can then reuse the home. So a thread
+    that writes the home or the staged folder must finish first.
+
+    The wait has no timeout of its own. Fabric bounds start from outside: at
+    its start deadline it terminates the adapter host process, thread
+    included. A bound here would let stop run while the thread still writes.
+    """
+
+    worker = asyncio.ensure_future(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.wait({worker})
+            except asyncio.CancelledError:
+                pass
+        if not worker.cancelled():
+            # The cancellation wins; a failure of the thread is only logged.
+            error = worker.exception()
+            if error is not None:
+                LOGGER.warning(
+                    "Hermes skill work failed after start was cancelled",
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+        raise
+
+
+async def _prepare_skills(
+    plan: skills.SkillPlan, hermes_home: Path
+) -> dict[str, Any] | None:
+    """Copy the selected bundled skills into the home and observe what loads.
+
+    Hermes's own entry points copy its bundled skills into the home at start;
+    the embedded agent does not, so the adapter does whenever
+    ``skills.bundled`` is set or a native interface, which runs that copy
+    itself, is enabled. It first removes Hermes's unchanged earlier
+    copies of the left-out bundled skills. The copy seeds Hermes's essential
+    skills even when no bundled skill is selected, and removes a stale copy
+    that an external skill replaces. Returns the ``output.skills`` report and
+    warns once.
+    """
+
+    if plan.stale_copies:
+        try:
+            await _run_to_completion(skills.remove_copies, plan, hermes_home)
+        except (OSError, ValueError) as error:
+            raise lifecycle.LifecycleError(
+                "hermes_skill_invalid",
+                "Hermes's copy of a left-out bundled skill could not be removed "
+                "from its home",
+                metadata={
+                    "field": plan.selection_field,
+                    "reason": "excluded_bundled_skill_not_removed",
+                    "paths": [str(folder) for _name, folder in plan.stale_copies],
+                },
+            ) from error
+    sync_result = None
+    if plan.sync:
+        try:
+            sync_result = await _run_to_completion(skills.sync_bundled)
+        except Exception as error:
+            if plan.bundled is None:
+                # Run only for the report, ahead of the interfaces' own copy,
+                # which ignores a failure: keep starting, as they do.
+                LOGGER.warning(
+                    "Hermes bundled skills could not be copied", exc_info=True
+                )
+            else:
+                raise lifecycle.LifecycleError(
+                    "hermes_skill_invalid",
+                    "Hermes could not copy its bundled skills into its home",
+                    metadata={"field": "skills.bundled", "reason": "sync_failed"},
+                ) from error
+    try:
+        # Tells Hermes's copies of bundled skills from the agent's own skills
+        # when only skills.directories is set.
+        await asyncio.to_thread(skills.load_inventory, plan)
+    except Exception:
+        LOGGER.warning("Hermes bundled skills could not be listed", exc_info=True)
+    try:
+        catalog = await asyncio.to_thread(skills.native_catalog)
+    except Exception:
+        # The report is diagnostic: keep the checked plan rather than fail start.
+        LOGGER.warning("Hermes skill catalog could not be observed", exc_info=True)
+        observation = skills.SkillObservation(plan.load or skills.DirectoryLoad())
+    else:
+        observation = skills.observe(plan, catalog, sync_result=sync_result)
+    observation.warn()
+    return observation.report()
+
+
+def _hermes_home(runtime_context: RuntimeContext, base_dir: str) -> Path:
+    """Return the agent's state folder when Fabric keeps state across runtimes,
+    otherwise this runtime's own folder."""
+    if runtime_context.state_dir:
+        return Path(runtime_context.state_dir)
+    return (
+        _artifact_root(runtime_context, base_dir)
+        / ".fabric"
+        / "hermes"
+        / "runtimes"
+        / runtime_context.runtime_id
+    )
+
+
 def _artifact_root(runtime_context: RuntimeContext, base_dir: str) -> Path:
     root = runtime_context.artifacts.root
     if root:
@@ -693,7 +1334,6 @@ def _invoke_hermes_turn(
             conversation_history=conversation_history,
             task_id=task_id,
             sync_honcho=False,
-            dont_review=True,
         )
         result = agent.run_conversation(
             user_message,
@@ -712,7 +1352,6 @@ def filter_supported_call_kwargs(func: Any, **kwargs: Any) -> dict[str, Any]:
     signature = inspect.signature(func)
     supported = set(signature.parameters)
     return {key: value for key, value in kwargs.items() if key in supported}
-
 
 
 # Selected software reported by the shared lifecycle host; no dependency scan.

@@ -125,6 +125,7 @@ def install_fake_client(
     monkeypatch: pytest.MonkeyPatch,
     response_factory: Callable[[MagicMock], AsyncIterator[Message]],
 ) -> list[MagicMock]:
+    """Replace ClaudeSDKClient with mocks that stream the given responses."""
     clients: list[MagicMock] = []
     client_type = adapter.ClaudeSDKClient
 
@@ -137,6 +138,7 @@ def install_fake_client(
         client.receive_response.side_effect = lambda: response_factory(client)
         client.disconnect = AsyncMock()
         client.interrupt = AsyncMock()
+        client.get_mcp_status = AsyncMock(return_value={"mcpServers": []})
         clients.append(client)
         return client
 
@@ -555,10 +557,12 @@ def test_claude_maps_mcp_custom_headers(claude_payload, monkeypatch):
 async def test_claude_invoke_passes_remaining_budget_to_query(
     claude_payload, monkeypatch
 ):
+    """Claude Code invoke passes remaining budget to query."""
     runtime = adapter.ClaudeRuntime()
     runtime._agent_config = agent_config(claude_payload)
     runtime._fabric_runtime_id = claude_payload["runtime_context"]["runtime_id"]
     runtime._client = MagicMock(spec=adapter.ClaudeSDKClient)
+    runtime._client.get_mcp_status.return_value = {"mcpServers": []}
     run_query = AsyncMock(return_value={"completed": False})
     monkeypatch.setattr(runtime, "_run_query", run_query)
     remaining_timeout = MagicMock(return_value=7.0)
@@ -578,7 +582,11 @@ async def test_claude_invoke_passes_remaining_budget_to_query(
         <= invocation_deadline
         <= after + expected_timeout + 0.1
     )
-    remaining_timeout.assert_called_once_with(invocation_deadline)
+    # The query and the MCP status read after it share the invocation deadline.
+    assert remaining_timeout.call_args_list == [
+        ((invocation_deadline,),),
+        ((invocation_deadline,),),
+    ]
     assert run_query.await_args.args[2] == 7.0
 
 
@@ -1484,6 +1492,231 @@ async def test_claude_runtime_cost_starts_from_zero_for_each_client(
     assert await invocation_costs(claude_payload, 1) == [0.10]
 
 
+def mcp_status(**statuses: str) -> dict[str, Any]:
+    return {
+        "mcpServers": [
+            {
+                "name": name,
+                "status": status,
+                "error": "connect to https://user:secret@mcp.example.test failed",
+            }
+            for name, status in statuses.items()
+        ]
+    }
+
+
+def test_unavailable_mcp_servers_maps_native_status(claude_payload):
+    """``unavailable_mcp_servers`` maps native status."""
+    config = agent_config(claude_payload)
+
+    unavailable = adapter.unavailable_mcp_servers(
+        config,
+        mcp_status(
+            repo="failed",
+            docs="needs-auth",
+            unconfigured="failed",
+        ),
+    )
+
+    assert unavailable == [
+        {"name": "repo", "transport": "stdio", "reason": "failed"},
+        {
+            "name": "docs",
+            "transport": "streamable-http",
+            "reason": "authentication_required",
+        },
+    ]
+    assert "secret" not in json.dumps(unavailable)
+
+
+@pytest.mark.parametrize("status", ["connected", "pending", "disabled"])
+def test_unavailable_mcp_servers_skips_usable_or_unsettled_servers(
+    claude_payload, status
+):
+    """``unavailable_mcp_servers`` skips usable or unsettled servers."""
+    assert (
+        adapter.unavailable_mcp_servers(
+            agent_config(claude_payload), mcp_status(repo=status, docs=status)
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "response", [None, {}, {"mcpServers": None}, {"mcpServers": ["repo"]}]
+)
+def test_unavailable_mcp_servers_rejects_malformed_status(claude_payload, response):
+    """``unavailable_mcp_servers`` rejects malformed status."""
+    assert (
+        adapter.unavailable_mcp_servers(agent_config(claude_payload), response) is None
+    )
+
+
+async def start_runtime(claude_payload: dict[str, Any]) -> adapter.ClaudeRuntime:
+    """Start a Claude Code runtime from a test payload."""
+    start_payload = dict(claude_payload)
+    start_payload.pop("request")
+    runtime = adapter.ClaudeRuntime()
+    await runtime.start(lifecycle_start(start_payload))
+    return runtime
+
+
+async def test_claude_runtime_reports_current_unavailable_mcp_servers(
+    claude_payload, monkeypatch, capsys
+):
+    """Claude Code runtime reports current unavailable MCP servers."""
+    clients = install_fake_client(
+        monkeypatch, lambda _client: (message async for message in _one_result())
+    )
+    runtime = await start_runtime(claude_payload)
+    clients[0].get_mcp_status.side_effect = [
+        mcp_status(repo="connected", docs="failed"),
+        mcp_status(repo="needs-auth", docs="failed"),
+        mcp_status(repo="connected", docs="connected"),
+    ]
+
+    results = [
+        await runtime.invoke(*lifecycle_invocation(claude_payload)) for _ in range(3)
+    ]
+    await runtime.stop()
+
+    assert [result.status for result in results] == [AgentRunStatus.SUCCEEDED] * 3
+    assert results[0].output["mcp"] == {
+        "unavailable_servers": [
+            {"name": "docs", "transport": "streamable-http", "reason": "failed"}
+        ]
+    }
+    assert results[1].output["mcp"] == {
+        "unavailable_servers": [
+            {"name": "docs", "transport": "streamable-http", "reason": "failed"},
+            {
+                "name": "repo",
+                "transport": "stdio",
+                "reason": "authentication_required",
+            },
+        ]
+    }
+    # A server that recovered inside the runtime leaves the report.
+    assert "mcp" not in results[2].output
+    stderr = capsys.readouterr().err
+    assert stderr.count("'docs' (streamable-http) is unavailable: failed") == 1
+    assert stderr.count("'repo' (stdio) is unavailable: authentication_required") == 1
+    assert "secret" not in stderr
+
+
+async def _one_result() -> AsyncIterator[Message]:
+    """Stream a single successful result message."""
+    yield running_total_result(0.1)
+
+
+async def test_claude_runtime_does_not_cache_mcp_failures_across_runtimes(
+    claude_payload, monkeypatch, capsys
+):
+    """Claude Code runtime does not cache MCP failures across runtimes."""
+    clients = install_fake_client(
+        monkeypatch, lambda _client: (message async for message in _one_result())
+    )
+    first_runtime = await start_runtime(claude_payload)
+    clients[0].get_mcp_status.return_value = mcp_status(docs="failed")
+    first = await first_runtime.invoke(*lifecycle_invocation(claude_payload))
+    await first_runtime.stop()
+
+    second_runtime = await start_runtime(claude_payload)
+    clients[1].get_mcp_status.return_value = mcp_status(docs="connected")
+    second = await second_runtime.invoke(*lifecycle_invocation(claude_payload))
+    await second_runtime.stop()
+
+    assert first.output["mcp"]["unavailable_servers"][0]["name"] == "docs"
+    assert "mcp" not in second.output
+    assert capsys.readouterr().err.count("'docs'") == 1
+
+
+async def test_claude_runtime_omits_mcp_report_when_status_is_unobservable(
+    claude_payload, monkeypatch
+):
+    """Claude Code runtime omits MCP report when status is unobservable."""
+    clients = install_fake_client(
+        monkeypatch, lambda _client: (message async for message in _one_result())
+    )
+    runtime = await start_runtime(claude_payload)
+    clients[0].get_mcp_status.side_effect = RuntimeError("secret status failure")
+
+    result = await runtime.invoke(*lifecycle_invocation(claude_payload))
+    await runtime.stop()
+
+    assert result.status is AgentRunStatus.SUCCEEDED
+    assert "mcp" not in result.output
+
+
+async def test_claude_runtime_caps_wait_for_unanswered_mcp_status(
+    claude_payload, monkeypatch
+):
+    """A CLI that never answers the status request does not hold the result."""
+    monkeypatch.setattr(adapter, "MCP_STATUS_TIMEOUT_SECONDS", 0.05)
+    clients = install_fake_client(
+        monkeypatch, lambda _client: (message async for message in _one_result())
+    )
+    runtime = await start_runtime(claude_payload)
+
+    async def never_answer():
+        await asyncio.Event().wait()
+
+    clients[0].get_mcp_status.side_effect = never_answer
+
+    result = await asyncio.wait_for(
+        runtime.invoke(*lifecycle_invocation(claude_payload)), timeout=5
+    )
+    await runtime.stop()
+
+    assert result.status is AgentRunStatus.SUCCEEDED
+    assert "mcp" not in result.output
+
+
+async def test_claude_runtime_skips_mcp_status_without_mcp_servers(
+    claude_payload, monkeypatch
+):
+    """Claude Code runtime skips MCP status without MCP servers."""
+    claude_payload["config"].pop("mcp")
+    clients = install_fake_client(
+        monkeypatch, lambda _client: (message async for message in _one_result())
+    )
+    runtime = await start_runtime(claude_payload)
+
+    result = await runtime.invoke(*lifecycle_invocation(claude_payload))
+    await runtime.stop()
+
+    assert result.status is AgentRunStatus.SUCCEEDED
+    assert "mcp" not in result.output
+    clients[0].get_mcp_status.assert_not_called()
+
+
+async def test_claude_runtime_propagates_cancellation_during_mcp_status(
+    claude_payload, monkeypatch
+):
+    """Claude Code runtime propagates cancellation during MCP status."""
+    clients = install_fake_client(
+        monkeypatch, lambda _client: (message async for message in _one_result())
+    )
+    runtime = await start_runtime(claude_payload)
+    requested = asyncio.Event()
+
+    async def blocked_status() -> dict[str, Any]:
+        requested.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    clients[0].get_mcp_status.side_effect = blocked_status
+    invocation = asyncio.create_task(
+        runtime.invoke(*lifecycle_invocation(claude_payload))
+    )
+    await requested.wait()
+    invocation.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await invocation
+    await runtime.stop()
+
+
 async def test_claude_runtime_removes_mcp_config_after_failed_sdk_connect(
     claude_payload, monkeypatch
 ):
@@ -1508,6 +1741,183 @@ async def test_claude_runtime_removes_mcp_config_after_failed_sdk_connect(
     assert caught.value.code == "claude_connection_failed"
     assert len(staged_paths) == 1
     assert not staged_paths[0].exists()
+
+
+@pytest.mark.parametrize(
+    ("stderr_lines", "expected_reason"),
+    [
+        (
+            [
+                "Authorization: Bearer credential-canary",
+                "ANTHROPIC_API_KEY=credential-canary",
+                '{"prompt": "private prompt", "environment": {"TOKEN": "credential-canary"}}',
+                "x" * 200_000,
+                "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons",
+            ],
+            "root/sudo",
+        ),
+        (["Invalid model name: credential-canary"], "model"),
+        (["The model credential-canary does not exist"], "model"),
+        (
+            [
+                "Invalid model name: credential-canary",
+                "Unsupported reasoning effort: credential-canary",
+                "--dangerously-skip-permissions cannot be used with root/sudo privileges",
+            ]
+            * 1000,
+            "root/sudo",
+        ),
+        (["Unsupported reasoning effort: credential-canary"], "effort"),
+        (["unrecognized credential-canary private prompt"], "omitted"),
+        ([], None),
+    ],
+    ids=[
+        "permission-with-secrets-and-large-output",
+        "model",
+        "model-not-found",
+        "repeated-reasons",
+        "effort",
+        "unknown",
+        "no-stderr",
+    ],
+)
+async def test_claude_startup_diagnostics_are_safe_and_keep_sdk_failure(
+    claude_payload, monkeypatch, stderr_lines, expected_reason
+):
+    client = MagicMock(spec=adapter.ClaudeSDKClient)
+    client.disconnect = AsyncMock()
+    native_error = CLIConnectionError("Check stderr")
+    options_seen = []
+
+    def build_client(options):
+        options_seen.append(options)
+        assert options.mcp_servers.exists()
+
+        async def fail_connect():
+            for line in stderr_lines:
+                options.stderr(line)
+            raise native_error
+
+        client.connect = AsyncMock(side_effect=fail_connect)
+        return client
+
+    monkeypatch.setattr(adapter, "ClaudeSDKClient", build_client)
+    runtime = adapter.ClaudeRuntime()
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        await runtime.start(lifecycle_start(claude_payload))
+
+    assert caught.value.code == "claude_connection_failed"
+    assert caught.value.__cause__ is native_error
+    metadata = dict(caught.value.metadata)
+    response = adapter.lifecycle._failure_response("start", caught.value)
+    if metadata:
+        assert response["outcome"]["error"]["metadata"] == metadata
+    else:
+        assert "metadata" not in response["outcome"]["error"]
+    serialized = json.dumps(response)
+    assert "credential-canary" not in serialized
+    assert "private prompt" not in serialized
+    assert len(serialized) < 2048
+    if expected_reason is None:
+        assert metadata == {}
+    else:
+        assert expected_reason in " ".join(metadata["startup_diagnostics"])
+    assert not options_seen[0].mcp_servers.parent.exists()
+    assert runtime._client is None
+    await runtime.stop()
+    # A retained SDK callback must not accumulate diagnostics after startup.
+    options_seen[0].stderr("Invalid model name: late-credential-canary")
+    assert caught.value.metadata == metadata
+
+
+async def test_claude_startup_diagnostics_do_not_capture_invocation_stderr(
+    claude_payload, monkeypatch
+):
+    client = MagicMock(spec=adapter.ClaudeSDKClient)
+    client.connect = AsyncMock()
+    client.disconnect = AsyncMock()
+    options_seen = []
+
+    def build_client(options):
+        options_seen.append(options)
+        options.stderr("Invalid model name: startup-canary")
+        return client
+
+    monkeypatch.setattr(adapter, "ClaudeSDKClient", build_client)
+    runtime = adapter.ClaudeRuntime()
+    await runtime.start(lifecycle_start(claude_payload))
+    capture = options_seen[0].stderr
+    for _ in range(1000):
+        capture("Invalid model name: invocation-canary")
+    assert capture.__self__.metadata() == {}
+    await runtime.stop()
+    client.disconnect.assert_awaited_once()
+
+
+async def test_claude_startup_cancellation_keeps_exception_and_cleans_up(
+    claude_payload, monkeypatch
+):
+    client = MagicMock(spec=adapter.ClaudeSDKClient)
+    cancelled = asyncio.CancelledError()
+    options_seen = []
+
+    def build_client(options):
+        options_seen.append(options)
+        options.stderr("Invalid model name: credential-canary")
+        client.connect = AsyncMock(side_effect=cancelled)
+        return client
+
+    monkeypatch.setattr(adapter, "ClaudeSDKClient", build_client)
+    runtime = adapter.ClaudeRuntime()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await runtime.start(lifecycle_start(claude_payload))
+    assert caught.value is cancelled
+    assert not options_seen[0].mcp_servers.parent.exists()
+    assert runtime._client is None
+    assert options_seen[0].stderr.__self__.metadata() == {}
+    await runtime.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses an executable POSIX fixture")
+async def test_claude_native_startup_failure_retains_permission_reason(
+    claude_payload, tmp_path, monkeypatch
+):
+    cli = tmp_path / "failing-claude"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if '-v' in sys.argv:\n"
+        "    print('2.1.299 (Claude Code)')\n"
+        "    raise SystemExit(0)\n"
+        "sys.stderr.write('Authorization: Bearer credential-canary\\n')\n"
+        "sys.stderr.write('x' * 200_000 + '\\n')\n"
+        "sys.stderr.write('--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons\\n')\n"
+        "sys.stderr.flush()\n"
+        "raise SystemExit(23)\n",
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
+    os.environ["FABRIC_TEST_CLAUDE_CLI_PATH"] = str(cli)
+    cleanup = MagicMock(wraps=adapter._cleanup_mcp_config)
+    monkeypatch.setattr(adapter, "_cleanup_mcp_config", cleanup)
+    runtime = adapter.ClaudeRuntime()
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        await asyncio.wait_for(runtime.start(lifecycle_start(claude_payload)), 15)
+
+    assert caught.value.code == "claude_process_failed"
+    assert isinstance(caught.value.__cause__, ProcessError)
+    assert caught.value.__cause__.exit_code == 23
+    assert caught.value.metadata["exit_code"] == 23
+    staged_path = cleanup.call_args.args[0]
+    assert isinstance(staged_path, Path)
+    assert not staged_path.parent.exists()
+    diagnostics = " ".join(caught.value.metadata["startup_diagnostics"])
+    assert "root/sudo" in diagnostics
+    assert "credential-canary" not in json.dumps(caught.value.metadata)
+    assert len(json.dumps(caught.value.metadata)) < 2048
+    assert runtime._mcp_config_path is None
+    assert runtime._client is None
+    await runtime.stop()
 
 
 def test_cleanup_mcp_config_removes_runtime_directory(tmp_path):

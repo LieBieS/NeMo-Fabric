@@ -4,24 +4,43 @@
 """Versioned local requests and safe command responses."""
 
 import json
+import math
+import re
 import sys
 from typing import Any
 
-from nemo_fabric import FabricConfigError, RunResult, RuntimeHandle
+from nemo_fabric import FabricConfigError, RunResult, RuntimeHandle, RuntimeStatusReport
 from nemo_fabric.runtime_server.health import validate_check_response
 
 INTERFACE_VERSION = 2
 REQUEST_LIMIT = 512 * 1024
 RESPONSE_LIMIT = 4 * 1024 * 1024
+
+
+def response_transport_limit(max_response_bytes: int = RESPONSE_LIMIT) -> int:
+    """Match the native core allowance; provider calls forward that computed value."""
+    return min(max_response_bytes * 6 + 1024 * 1024, sys.maxsize * 2 + 1)
+
+
 CALL_SECONDS = 320.0
 READ_SECONDS = 10.0
 SHUTDOWN_SECONDS = 4.0
 SOCKET_PATH = "/sandbox/fabric.sock"
-OPERATIONS = ("start", "invoke", "stop", "serve", "check")
+OPERATIONS = ("start", "invoke", "stop", "serve", "check", "status", "result")
+# A cause is an SDK or adapter error code, never its message or other values.
+CAUSE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+CAUSE_SUFFIX = re.compile(rf" Cause: ({CAUSE.pattern})\.\Z")
 CONFIG_OPERATIONS = ("start",)
 LIFECYCLE_OPERATIONS = ("start", "stop")
 
 MESSAGES = {
+    "state_in_use": "Another runtime still owns the supplied retained storage.",
+    "session_not_found": "The selected session was not found in the supplied retained storage.",
+    "session_incompatible": "The selected session or retained storage cannot be safely opened.",
+    "session_adapter_mismatch": "The session reference targets another adapter.",
+    "session_ref_invalid": "The session reference is invalid.",
+    "session_storage_required": "Durable sessions require retained storage.",
+    "session_resume_unsupported": "The adapter does not support durable sessions.",
     "platform_unsupported": "The command bridge requires a Unix platform.",
     "cleanup_unconfirmed": "Previous runtime cleanup is unconfirmed; replace the sandbox before restarting the server.",
     "runtime_busy": "A runtime operation is in progress; cleanup is unconfirmed.",
@@ -33,7 +52,12 @@ MESSAGES = {
     "start_failed": "Fabric could not establish an active runtime.",
     "start_uncertain": "A previous runtime start has an uncertain outcome; replace the sandbox before starting another.",
     "runtime_id_conflict": "Fabric returned a runtime ID that is already in use.",
+    "runtime_limit_reached": "The client runtime limit has been reached; stop an owned runtime before starting another.",
+    "status_failed": "Fabric could not read the recorded runtime status.",
     "stop_failed": "Fabric could not complete the stop operation.",
+    "timeout": "The invocation exceeded its deadline.",
+    "result_failed": "Fabric could not retrieve the saved invocation result.",
+    "invocation_timeout": "The invocation reply exceeded its deadline; work may continue. Retrieve the result using the original request ID; do not submit it again with a new ID.",
     "invoke_failed": "Fabric did not report a successful invocation.",
     "host_stopping": "The Fabric host is shutting down.",
     "runtime_unavailable": "No active Fabric runtime is available.",
@@ -61,6 +85,32 @@ MESSAGES = {
 }
 
 
+def timeout_details(value: Any) -> dict[str, Any]:
+    """Keep bounded deadline identity, excluding arbitrary guest diagnostics."""
+    if not isinstance(value, dict):
+        return {}
+    details = {}
+    for key, item in value.items():
+        if key == "owner" and item in ("adapter", "fabric_runtime"):
+            details[key] = item
+        elif (
+            key in ("cause_code", "native_code")
+            and isinstance(item, str)
+            and CAUSE.fullmatch(item)
+        ):
+            details[key] = item
+        elif (
+            key == "timeout_seconds"
+            and type(item) in (int, float)
+            and 0 <= item <= sys.float_info.max
+            and math.isfinite(item)
+        ):
+            details[key] = item
+        elif key == "deadline_millis" and type(item) is int and 0 <= item <= 2**64 - 1:
+            details[key] = item
+    return details
+
+
 class ProtocolError(ValueError):
     """A fixed diagnostic that never includes request values or raw exceptions."""
 
@@ -70,11 +120,19 @@ class ProtocolError(ValueError):
         stage: str = "request",
         *,
         unsupported: bool = False,
+        cause: str | None = None,
+        details: Any = None,
     ):
         self.code = code
         self.stage = stage
         self.unsupported = unsupported
-        super().__init__(MESSAGES[code])
+        self.details = (
+            timeout_details(details) if code == "timeout" and stage == "invoke" else {}
+        )
+        message = MESSAGES[code]
+        if isinstance(cause, str) and CAUSE.fullmatch(cause):
+            message = f"{message} Cause: {cause}."
+        super().__init__(message)
 
 
 def envelope(
@@ -99,6 +157,7 @@ def envelope(
             "stage": error.stage,
             "message": str(error),
             "effects": effects,
+            **({"details": error.details} if error.details else {}),
         }
         if error
         else None,
@@ -115,9 +174,9 @@ def validate_request(request: Any) -> str:
     ):
         raise ProtocolError("interface_unsupported", unsupported=True)
     required = {"interface_version", "operation"}
-    if operation in ("start", "invoke", "stop"):
+    if operation in ("start", "invoke", "stop", "status", "result"):
         required.add("agent")
-    if operation in ("invoke", "stop"):
+    if operation in ("invoke", "stop", "status", "result"):
         required.add("runtime_id")
     if operation == "start":
         required.add("config")
@@ -126,7 +185,11 @@ def validate_request(request: Any) -> str:
         if len(payload_fields) != 1:
             raise ProtocolError()
         required.update(payload_fields)
+    if operation == "result":
+        required.add("request_id")
     allowed = required.copy()
+    if operation == "start":
+        allowed.add("session_ref")
     if operation == "check":
         allowed.add("timeout_seconds")
         if request.keys() & {"agent", "runtime_id"}:
@@ -146,7 +209,7 @@ def validate_request(request: Any) -> str:
             raise ProtocolError()
     if not required <= request.keys() or not request.keys() <= allowed:
         raise ProtocolError()
-    for field in ("agent", "runtime_id"):
+    for field in ("agent", "runtime_id", "request_id"):
         if field in request and (
             not isinstance(request[field], str)
             or not request[field].strip()
@@ -215,19 +278,23 @@ def encode_request(request: dict[str, Any]) -> bytes:
     return encoded
 
 
-def encode_response(response: dict[str, Any]) -> bytes:
+def encode_response(response: dict[str, Any], *, limit: int = RESPONSE_LIMIT) -> bytes:
     try:
         encoded = _encode(response)
-        if len(encoded) <= RESPONSE_LIMIT:
+        if len(encoded) <= limit:
             return encoded
     except (ValueError, TypeError, RecursionError):
         pass
     return _encode(
         envelope(
             response["operation"],
-            changed=False if response["operation"] == "check" else None,
+            changed=False
+            if response["operation"] in ("check", "status", "result")
+            else None,
             error=ProtocolError("response_too_large", "transport"),
-            effects="none" if response["operation"] == "check" else "unknown",
+            effects="none"
+            if response["operation"] in ("check", "status", "result")
+            else "unknown",
         )
     )
 
@@ -248,7 +315,9 @@ def validate_response(response: dict[str, Any], operation: str) -> None:
     if error is not None:
         if (
             not isinstance(error, dict)
-            or set(error) != {"code", "stage", "message", "effects"}
+            or not {"code", "stage", "message", "effects"}
+            <= set(error)
+            <= {"code", "stage", "message", "effects", "details"}
             or not isinstance(error["code"], str)
             or error["code"] not in MESSAGES
             or error["stage"]
@@ -259,18 +328,55 @@ def validate_response(response: dict[str, Any], operation: str) -> None:
                 "stop",
                 "invoke",
                 "check",
+                "status",
+                "result",
                 "transport",
             )
             or error["effects"] not in ("none", "applied", "unknown")
         ):
             raise invalid
-        error["message"] = MESSAGES[error["code"]]
+        details = (
+            timeout_details(error.get("details"))
+            if error["code"] == "timeout" and error["stage"] == "invoke"
+            else {}
+        )
+        if details:
+            error["details"] = details
+        else:
+            error.pop("details", None)
+        # Replace server text with the fixed message, keeping only its cause code.
+        cause = (
+            CAUSE_SUFFIX.search(error["message"])
+            if isinstance(error["message"], str)
+            else None
+        )
+        error["message"] = str(
+            ProtocolError(error["code"], cause=cause[1] if cause else None)
+        )
+        if operation in ("status", "result"):
+            if (
+                response["changed"] is not False
+                or error["effects"] != "none"
+                or response["result"] is not None
+            ):
+                raise invalid
+            return
         if operation != "check":
             return
     result = response["result"]
     try:
         if operation == "check":
             validate_check_response(response)
+        elif operation == "status":
+            report = RuntimeStatusReport.from_mapping(result)
+            if response["changed"] is not False or report.server_state is None:
+                raise invalid
+            response["result"] = report.to_mapping()
+        elif operation == "result":
+            if result is not None:
+                RunResult.from_mapping(result)
+            if response["changed"] is not False:
+                raise invalid
         elif operation == "invoke":
             RunResult.from_mapping(result)
             if response["changed"] is not None:
@@ -284,5 +390,11 @@ def validate_response(response: dict[str, Any], operation: str) -> None:
                 raise invalid
         else:
             raise invalid
-    except (FabricConfigError, TypeError, ValueError, KeyError) as error:
+    except (
+        FabricConfigError,
+        TypeError,
+        ValueError,
+        KeyError,
+        RecursionError,
+    ) as error:
         raise invalid from error

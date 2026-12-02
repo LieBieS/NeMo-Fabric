@@ -28,6 +28,7 @@ from nemo_fabric.runtime_server.protocol import (
     SHUTDOWN_SECONDS,
     SOCKET_PATH,
     ProtocolError,
+    response_transport_limit,
     decode_object,
     encode_request,
     encode_response,
@@ -88,7 +89,8 @@ async def client(
     request: dict[str, Any],
     *,
     socket_path: Path = Path(SOCKET_PATH),
-    timeout: float = CALL_SECONDS,
+    timeout: float | None = None,
+    response_limit: int = response_transport_limit(),
 ) -> dict[str, Any]:
     started = time.monotonic()
     operation = request["operation"]
@@ -101,15 +103,40 @@ async def client(
     writer = None
     try:
         encoded = encode_request(request)
+        if operation == "invoke":
+            from nemo_fabric.models import RunRequest
+
+            try:
+                payload = (
+                    RunRequest.model_validate(request["request"])
+                    if "request" in request
+                    else RunRequest(input=request["input"])
+                )
+            except (TypeError, ValueError):
+                raise ProtocolError("invalid_request") from None
+            request = {
+                key: value
+                for key, value in request.items()
+                if key not in ("request", "input")
+            }
+            request["request"] = payload.to_mapping()
+            encoded = encode_request(request)
         if operation == "check":
-            timeout = min(timeout, request.get("timeout_seconds", CHECK_SECONDS))
-        deadline = started + timeout
+            timeout = min(
+                timeout if timeout is not None else CALL_SECONDS,
+                request.get("timeout_seconds", CHECK_SECONDS),
+            )
+        elif operation != "invoke" and timeout is None:
+            timeout = CALL_SECONDS
+        deadline = started + timeout if timeout is not None else None
         # One deadline covers connection, write, and the complete response.
         async with asyncio.timeout_at(
             asyncio.get_running_loop().time() + max(0, deadline - time.monotonic())
+            if deadline is not None
+            else None
         ):
             reader, writer = await asyncio.open_unix_connection(
-                socket_path, limit=RESPONSE_LIMIT
+                socket_path, limit=response_limit
             )
             if operation == "check":
                 remaining = deadline - time.monotonic()
@@ -119,8 +146,29 @@ async def client(
             writer.write(encoded)
             sent = True
             await writer.drain()
-            response = await read_message(reader, RESPONSE_LIMIT)
+            response = await read_message(reader, response_limit)
             validate_response(response, operation)
+            if (
+                operation == "result"
+                and response["status"] == "succeeded"
+                and response["result"] is not None
+            ):
+                if any(
+                    response["result"][key] != request[request_key]
+                    for key, request_key in (
+                        ("agent_name", "agent"),
+                        ("runtime_id", "runtime_id"),
+                        ("request_id", "request_id"),
+                    )
+                ):
+                    raise ProtocolError("invalid_response", "transport")
+            if operation == "status" and response["status"] == "succeeded":
+                result = response["result"]
+                if (result["runtime_id"], result["agent_name"]) != (
+                    request["runtime_id"],
+                    request["agent"],
+                ):
+                    raise ProtocolError("invalid_response", "transport")
             if operation == "check":
                 finished = time.monotonic()
                 if finished >= deadline:
@@ -145,6 +193,15 @@ async def client(
                     report["completed_at"] = (
                         datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                     )
+            if (
+                operation == "invoke"
+                and response["error"] is not None
+                and response["error"]["effects"] == "unknown"
+            ):
+                response["result"] = {
+                    "runtime_id": request["runtime_id"],
+                    "request_id": request["request"]["request_id"],
+                }
             return response
     except (OSError, ValueError, TypeError, KeyError, TimeoutError) as error:
         if operation == "check" and isinstance(error, TimeoutError):
@@ -170,12 +227,23 @@ async def client(
             )
         if not isinstance(error, ProtocolError):
             error = ProtocolError(
-                "invalid_response" if sent else "host_unavailable", "transport"
+                "invocation_timeout"
+                if sent and operation == "invoke" and isinstance(error, TimeoutError)
+                else "invalid_response"
+                if sent
+                else "host_unavailable",
+                "transport",
             )
         uncertain = sent and operation in (*LIFECYCLE_OPERATIONS, "invoke")
+        recovery = None
+        if uncertain and operation == "invoke" and "request" in request:
+            recovery = {
+                "runtime_id": request["runtime_id"],
+                "request_id": request["request"]["request_id"],
+            }
         return envelope(
             operation,
-            None,
+            recovery,
             changed=None if uncertain else False,
             error=error,
             effects="unknown" if uncertain else "none",
@@ -242,10 +310,12 @@ async def serve(
                 async with asyncio.timeout(READ_SECONDS):
                     request = await read_message(reader, REQUEST_LIMIT)
                 response = await host.handle(request)
+                response_limit = host.response_limit_bytes(request)
             except (ValueError, TimeoutError):
                 response = envelope("unknown", error=ProtocolError())
+                response_limit = RESPONSE_LIMIT
             # A disconnected bridge does not cancel or replay runtime work.
-            writer.write(encode_response(response))
+            writer.write(encode_response(response, limit=response_limit))
             await asyncio.wait_for(writer.drain(), READ_SECONDS)
         except (OSError, TimeoutError):
             pass

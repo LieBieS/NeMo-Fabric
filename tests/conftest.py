@@ -10,6 +10,7 @@ import tempfile
 import time
 import types
 import typing
+from collections.abc import Callable
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -44,6 +45,22 @@ def requires_hermes_agent_fixture():
         pytest.skip("Hermes Agent is not installed")
 
 
+@pytest.fixture(name="deepagents_extension")
+def deepagents_extension_fixture(monkeypatch) -> str:
+    """Make the custom tool and middleware fixture package importable.
+
+    The package is added to ``sys.path`` for in-process adapter tests and to
+    ``PYTHONPATH`` for adapters started in a separate host process. Returns the
+    package name.
+    """
+    source = CUR_DIR / "fixtures" / "deepagents_extension" / "src"
+    monkeypatch.syspath_prepend(str(source))
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [str(source), os.environ.get("PYTHONPATH")])
+    )
+    return "fabric_test_extension"
+
+
 @pytest.fixture(name="restore_environ", autouse=True)
 def restore_environ_fixture():
     """
@@ -69,6 +86,18 @@ def repo_root_fixture() -> Path:
     return CUR_DIR.parent.resolve()
 
 
+@pytest.fixture(name="runtime_status_validator")
+def runtime_status_validator_fixture(repo_root):
+    import json
+    from jsonschema import Draft202012Validator
+
+    schema = json.loads(
+        (repo_root / "schemas/sdk/runtime-status-report.schema.json").read_text()
+    )
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema)
+
+
 @pytest.fixture(name="default_skill")
 def default_skill_fixture() -> Path:
     return CUR_DIR / "fixtures" / "default"
@@ -77,6 +106,28 @@ def default_skill_fixture() -> Path:
 @pytest.fixture(name="alternate_skill")
 def alternate_skill_fixture() -> Path:
     return CUR_DIR / "fixtures" / "alternate"
+
+
+@pytest.fixture(name="make_read_only")
+def make_read_only_fixture() -> Iterator[Callable[[Path], Path]]:
+    """Remove write permission from a folder and everything in it, as a read-only
+    mount does, and restore it after the test so the folder can be cleaned up.
+
+    Use with ``_utils.utils.POSIX_PERMISSIONS``: Windows and root ignore it.
+    """
+    changed: list[Path] = []
+
+    def make_read_only(root: Path) -> Path:
+        for path in [root, *root.rglob("*")]:
+            path.chmod(path.stat().st_mode & ~0o222)
+            changed.append(path)
+        return root
+
+    try:
+        yield make_read_only
+    finally:
+        for path in changed:
+            path.chmod(path.stat().st_mode | 0o200)
 
 
 @pytest.fixture(name="hermes_shim_agent_dir_src", scope="session")

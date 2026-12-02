@@ -15,6 +15,8 @@ from nemo_fabric import Fabric
 from nemo_fabric import FabricConfigError
 from nemo_fabric import FabricError
 from nemo_fabric import RunResult
+from nemo_fabric import SkillDirectory
+from nemo_fabric.integrations.harbor.failure import failure_evidence
 from nemo_fabric.integrations.harbor.models import FabricRunPayload
 from nemo_fabric.integrations.harbor.models import FabricRunnerError
 from nemo_fabric.integrations.harbor.models import FabricRunnerFailure
@@ -52,16 +54,35 @@ async def run(payload: FabricRunPayload) -> RunResult:
                     stage="configuration",
                     code="harbor_skills_invalid",
                 )
-        existing_paths = (
-            {(base_dir / path).resolve() for path in config.skills.paths}
-            if config.skills is not None
-            else set()
-        )
-        for skill in skills:
-            resolved = skill.resolve()
-            if resolved not in existing_paths:
-                config.add_skill_path(skill)
-                existing_paths.add(resolved)
+        directories = config.skills.directories if config.skills is not None else None
+        if directories is not None:
+            # Keep the structured mode: one skill entry per task skill. This
+            # relies on the selected adapter supporting `skill` entries
+            # (`skills.directory_loading.supported_entries`); core rejects the
+            # run before start when it does not.
+            existing_paths = {
+                (base_dir / entry.skill).resolve()
+                for entry in directories
+                if entry.skill is not None
+            }
+            added = []
+            for skill in skills:
+                resolved = skill.resolve()
+                if resolved not in existing_paths:
+                    added.append(SkillDirectory(skill=str(skill)))
+                    existing_paths.add(resolved)
+            config.skills.directories = [*directories, *added]
+        else:
+            existing_paths = (
+                {(base_dir / path).resolve() for path in config.skills.paths}
+                if config.skills is not None
+                else set()
+            )
+            for skill in skills:
+                resolved = skill.resolve()
+                if resolved not in existing_paths:
+                    config.add_skill_path(skill)
+                    existing_paths.add(resolved)
     compatibility = (
         {"expected_descriptor_sha256": payload.adapter_descriptor_sha256}
         if payload.adapter_descriptor_sha256 is not None
@@ -75,13 +96,17 @@ async def run(payload: FabricRunPayload) -> RunResult:
         request=payload.request,
         **compatibility,
     )
-    publish_telemetry_evidence(
-        result,
-        Path(payload.logs_dir),
-        harbor_session_id=payload.request.context.get("harbor_session_id"),
-        harbor_context_id=payload.request.context.get("harbor_context_id"),
-        runtime_stopped=True,
-    )
+    try:
+        publish_telemetry_evidence(
+            result,
+            Path(payload.logs_dir),
+            harbor_session_id=payload.request.context.get("harbor_session_id"),
+            harbor_context_id=payload.request.context.get("harbor_context_id"),
+            runtime_stopped=True,
+        )
+    except BaseException as error:
+        error._fabric_partial_result = result.to_mapping()
+        raise
     return result
 
 
@@ -92,12 +117,13 @@ def main() -> None:
     args = parser.parse_args()
 
     args.result.parent.mkdir(parents=True, exist_ok=True)
+    payload = None
     try:
         payload = FabricRunPayload.model_validate_json(
             args.spec.read_text(encoding="utf-8")
         )
         result = asyncio.run(run(payload))
-    except Exception as error:
+    except (Exception, asyncio.CancelledError) as error:
         diagnostic = FabricRunnerError(
             stage=error.stage if isinstance(error, FabricError) else None,
             code=error.code if isinstance(error, FabricError) else None,
@@ -107,11 +133,30 @@ def main() -> None:
                 else f"Fabric runner failed ({type(error).__name__})"
             ),
             retryable=error.retryable if isinstance(error, FabricError) else False,
+            # Runtime observations belong in the bounded evidence envelope.
+            details=(
+                {
+                    key: value
+                    for key, value in error.details.items()
+                    if key != "runtime_evidence"
+                }
+                if isinstance(error, FabricError)
+                else {}
+            ),
         )
-        args.result.write_text(
-            FabricRunnerFailure(runner_error=diagnostic).model_dump_json(indent=2),
-            encoding="utf-8",
-        )
+        try:
+            document = FabricRunnerFailure(
+                runner_error=diagnostic, evidence=failure_evidence(error, payload)
+            ).model_dump_json(indent=2)
+        except Exception:
+            # Optional observation failures must not replace the original error
+            # or prevent legacy consumers from receiving its diagnostic.
+            document = FabricRunnerFailure(runner_error=diagnostic).model_dump_json(
+                indent=2, exclude={"evidence"}
+            )
+        args.result.write_text(document, encoding="utf-8")
+        if isinstance(error, asyncio.CancelledError):
+            raise
         raise SystemExit(1) from None
     args.result.write_text(json.dumps(result.to_mapping(), indent=2), encoding="utf-8")
     if result.status != "succeeded" or result.error is not None:

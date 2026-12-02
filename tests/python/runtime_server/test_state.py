@@ -6,7 +6,8 @@
 import asyncio
 
 import pytest
-from nemo_fabric import FabricConfigError, RunRequest, RuntimeStatus
+from nemo_fabric import FabricConfigError, FabricStateError, RunRequest, RuntimeStatus
+from nemo_fabric.errors import FabricRuntimeError
 from nemo_fabric.runtime_server.protocol import ProtocolError
 
 
@@ -30,6 +31,27 @@ async def test_start_delegates_to_existing_sdk(
     assert args[0].to_mapping()["metadata"]["name"] == config["metadata"]["name"]
     assert kwargs == {"base_dir": host.directory}
     mock_fabric.start_runtime.assert_awaited_once()
+
+
+@pytest.mark.parametrize("previously_used", [False, True])
+async def test_capacity_rejection_preserves_server_ownership_and_fixed_diagnostics(
+    host, host_request, mock_fabric, runtime_factory, previously_used
+):
+    if previously_used:
+        assert (await host.handle(host_request("start")))["status"] == "succeeded"
+    mock_fabric.start_runtime.side_effect = FabricStateError(
+        "TEST_ONLY_PRIVATE", stage="start", code="runtime_limit_reached"
+    )
+    response = await host.handle(host_request("start"))
+    assert response["error"]["code"] == "runtime_limit_reached"
+    assert response["error"]["effects"] == "none"
+    assert response["changed"] is False
+    assert not host.start_uncertain
+    assert host.has_used_runtime is previously_used
+    assert "TEST_ONLY_PRIVATE" not in str(response)
+    mock_fabric.start_runtime.side_effect = None
+    mock_fabric.start_runtime.return_value = runtime_factory("replacement")
+    assert (await host.handle(host_request("start")))["status"] == "succeeded"
 
 
 @pytest.mark.parametrize(
@@ -175,6 +197,58 @@ async def test_sdk_preflight_rejection_does_not_consume_lifecycle(
     assert "PRIVATE" not in str(response)
 
 
+FAILURE_MESSAGES = {
+    "start": "Fabric could not establish an active runtime.",
+    "invoke": "Fabric did not report a successful invocation.",
+    "stop": "Fabric could not complete the stop operation.",
+}
+
+
+async def fail_operation(
+    host, host_request, mock_fabric, mock_runtime, operation, error
+):
+    if operation == "start":
+        mock_fabric.start_runtime.side_effect = error
+        return await host.handle(host_request("start"))
+    await host.handle(host_request("start"))
+    getattr(mock_runtime, operation).side_effect = error
+    fields = {"input": {}} if operation == "invoke" else {}
+    return await host.handle(host_request(operation, **fields))
+
+
+@pytest.mark.parametrize("operation", ["start", "invoke", "stop"])
+async def test_failed_operation_names_the_runtime_error_code_without_its_message(
+    host, host_request, mock_fabric, mock_runtime, operation
+):
+    error = FabricRuntimeError(
+        f"adapter lifecycle {operation} failed: PRIVATE",
+        stage=operation,
+        code="openclaw_gateway_start_timeout",
+    )
+    response = await fail_operation(
+        host, host_request, mock_fabric, mock_runtime, operation, error
+    )
+    assert response["error"]["code"] == f"{operation}_failed"
+    assert response["error"]["message"] == (
+        f"{FAILURE_MESSAGES[operation]} Cause: openclaw_gateway_start_timeout."
+    )
+    assert "PRIVATE" not in str(response)
+
+
+@pytest.mark.parametrize("operation", ["start", "invoke", "stop"])
+@pytest.mark.parametrize("code", ["PRIVATE value", "x" * 65])
+async def test_failed_operation_omits_a_cause_that_is_not_an_identifier(
+    host, host_request, mock_fabric, mock_runtime, operation, code
+):
+    error = FabricRuntimeError("failed", stage=operation, code=code)
+    response = await fail_operation(
+        host, host_request, mock_fabric, mock_runtime, operation, error
+    )
+    assert response["error"]["code"] == f"{operation}_failed"
+    assert response["error"]["message"] == FAILURE_MESSAGES[operation]
+    assert "PRIVATE" not in str(response)
+
+
 async def test_uncertain_start_consumes_lifecycle_without_replay(
     host, host_request, mock_fabric
 ):
@@ -220,9 +294,15 @@ async def test_failed_stop_keeps_ownership_and_allows_distinct_runtime(
     assert "PRIVATE" not in str(response)
     assert host.runtimes["runtime-1"].runtime is mock_runtime
     assert host.runtimes["runtime-1"].state == "unknown"
-    replacement = runtime_factory("runtime-2")
+    replacement = runtime_factory("runtime-2", agent="independent")
     mock_fabric.start_runtime.return_value = replacement
-    assert (await host.handle(host_request("start")))["status"] == "succeeded"
+    config = {
+        "metadata": {"name": "independent"},
+        "harness": {"adapter_id": "test.host"},
+    }
+    assert (
+        await host.handle(host_request("start", agent="independent", config=config))
+    )["status"] == "succeeded"
     assert mock_fabric.start_runtime.await_count == 2
 
 
@@ -315,7 +395,9 @@ async def test_non_active_returned_runtime_is_owned_for_stop(
     assert next_response["result"]["runtime_id"] == "runtime-2"
 
 
-async def test_invoke_and_stop_are_serialized(host, host_request, mock_runtime):
+async def test_stop_does_not_wait_for_the_invocation_lock(
+    host, host_request, mock_runtime
+):
     await host.handle(host_request("start"))
     entered, release = asyncio.Event(), asyncio.Event()
     native = mock_runtime.invoke.return_value
@@ -330,7 +412,7 @@ async def test_invoke_and_stop_are_serialized(host, host_request, mock_runtime):
     await entered.wait()
     second = asyncio.create_task(host.handle(host_request("stop")))
     await asyncio.sleep(0)
-    mock_runtime.stop.assert_not_awaited()
+    mock_runtime.stop.assert_awaited_once()
     release.set()
     assert (await first)["status"] == "succeeded"
     assert (await second)["status"] == "succeeded"
@@ -415,3 +497,112 @@ async def test_stopped_runtime_records_are_bounded(
     assert (await host.handle(host_request("stop", runtime_id="runtime-129")))[
         "status"
     ] == "succeeded"
+
+
+@pytest.mark.parametrize("owner", ["adapter", "fabric_runtime"])
+async def test_native_invocation_deadline_keeps_timeout_reason(
+    host, host_request, mock_runtime, owner
+):
+    from nemo_fabric import FabricRuntimeError
+
+    await host.handle(host_request("start"))
+    details = {
+        "owner": owner,
+        "timeout_seconds": 0.25,
+        "deadline_millis": 12345,
+        "cause_code": "kiro_prompt_timeout",
+        "native_code": "acp_prompt_timeout",
+    }
+    mock_runtime.invoke.side_effect = FabricRuntimeError(
+        "PRIVATE",
+        stage="invoke",
+        code="timeout",
+        details={**details, "private": "PRIVATE"},
+    )
+    response = await host.handle(host_request("invoke", input="wait"))
+    assert response["error"]["code"] == "timeout"
+    assert response["error"]["stage"] == "invoke"
+    assert response["error"]["effects"] == "unknown"
+    assert response["error"]["details"] == details
+    from nemo_fabric.runtime_server.protocol import validate_response
+
+    validate_response(response, "invoke")
+    assert response["error"]["details"] == details
+    assert "PRIVATE" not in str(response)
+
+
+async def test_busy_stop_reaches_sdk_before_invocation_finishes(
+    host, host_request, mock_runtime
+):
+    await host.handle(host_request("start"))
+    entered, release = asyncio.Event(), asyncio.Event()
+    native = mock_runtime.invoke.return_value
+
+    async def invoke(**kwargs):
+        entered.set()
+        await release.wait()
+        return native
+
+    async def stop():
+        release.set()
+
+    mock_runtime.invoke.side_effect = invoke
+    mock_runtime.stop.side_effect = stop
+    task = asyncio.create_task(host.handle(host_request("invoke", input={})))
+    await entered.wait()
+    try:
+        response = await asyncio.wait_for(host.handle(host_request("stop")), 0.5)
+        assert response["status"] == "succeeded"
+        mock_runtime.stop.assert_awaited_once()
+    finally:
+        release.set()
+        await task
+
+
+async def test_shutdown_waits_for_a_pending_stop(host, host_request, mock_runtime):
+    await host.handle(host_request("start"))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stop():
+        if entered.is_set():
+            raise FabricStateError("shutdown is already in progress")
+        entered.set()
+        await release.wait()
+
+    mock_runtime.stop.side_effect = stop
+    stopping = asyncio.create_task(host.handle(host_request("stop")))
+    await entered.wait()
+    shutdown = asyncio.create_task(host.shutdown())
+    try:
+        async with asyncio.timeout(1):
+            while not host.shutting_down:
+                await asyncio.sleep(0)
+        assert not shutdown.done()
+        release.set()
+        assert (await stopping)["status"] == "succeeded"
+        await shutdown
+        mock_runtime.stop.assert_awaited_once()
+    finally:
+        release.set()
+        await asyncio.gather(stopping, shutdown, return_exceptions=True)
+
+
+async def test_unconfirmed_stop_blocks_replacement_but_not_other_agents(
+    host, host_request, mock_runtime, mock_fabric, runtime_factory, config
+):
+    await host.handle(host_request("start"))
+    mock_runtime.stop.side_effect = RuntimeError("PRIVATE shutdown detail")
+    assert (await host.handle(host_request("stop")))["error"]["code"] == "stop_failed"
+    rejected = await host.handle(host_request("start"))
+    assert rejected["error"]["code"] == "cleanup_unconfirmed"
+    assert "PRIVATE" not in str(rejected)
+    mock_fabric.start_runtime.assert_awaited_once()
+    mock_fabric.start_runtime.return_value = runtime_factory(
+        "independent", agent="other"
+    )
+    other_config = {**config, "metadata": {"name": "other"}}
+    assert (
+        await host.handle(host_request("start", agent="other", config=other_config))
+    )["status"] == "succeeded"
+    mock_runtime.stop.side_effect = None
+    assert (await host.handle(host_request("stop")))["status"] == "succeeded"

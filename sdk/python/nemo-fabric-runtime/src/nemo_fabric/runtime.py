@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 from collections.abc import Mapping, Sequence
@@ -32,6 +33,8 @@ from nemo_fabric.models import RunRequest
 from nemo_fabric.openai_streaming import OpenAIInvokeStream
 from nemo_fabric.streaming import InvokeStream
 from nemo_fabric.types import (
+    ErrorInfo,
+    SessionRef,
     RunPlan,
     RunResult,
     RuntimeHandle,
@@ -43,6 +46,12 @@ logger = logging.getLogger(__name__)
 
 _PI_ADAPTER_ID = "nvidia.fabric.pi"
 _PI_STREAM_CORRELATION_MODE = "pi_turn_window"
+# Result-store rejections do not dispatch a new turn to the adapter.
+_INVOCATION_REJECTION_CODES = (
+    "request_conflict",
+    "invocation_pending",
+    "stream_replay_unsupported",
+)
 
 
 class RuntimeStatus(str, Enum):
@@ -142,6 +151,20 @@ class Runtime:
         """Return the unique identifier for this started runtime lifecycle."""
 
         return self._runtime.runtime_id
+
+    @property
+    def session_ref(self) -> SessionRef | None:
+        """Return the confirmed durable native session, or None for legacy sessions."""
+        value = self._runtime.get("session_ref")
+        return None if value is None else SessionRef.from_mapping(value)
+
+    @property
+    def recovery_warnings(self) -> tuple[ErrorInfo, ...]:
+        """Return recovery warnings. Acknowledge them through a new RunRequest."""
+        return tuple(
+            ErrorInfo.from_mapping(value)
+            for value in self._runtime.get("recovery_warnings", ())
+        )
 
     @property
     def supports_streaming(self) -> bool:
@@ -259,7 +282,16 @@ class Runtime:
                     native_result = json.loads(encoded)
                     return native_result
 
-                result = await _call_blocking(invoke)
+                if (
+                    self._current_stream is not None
+                    and not self._current_stream._finalized
+                ):
+                    result = await _call_blocking(invoke)
+                else:
+                    with ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="fabric-invoke"
+                    ) as executor:
+                        result = await _call_blocking(invoke, executor=executor)
                 typed_result = RunResult.from_mapping(result)
             except asyncio.CancelledError:
                 if absorb_result and native_result is not None:
@@ -281,7 +313,10 @@ class Runtime:
                     return result
 
                 try:
-                    await _call_blocking(stop_after_cancel)
+                    with ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="fabric-stop"
+                    ) as executor:
+                        await _call_blocking(stop_after_cancel, executor=executor)
                 except asyncio.CancelledError:
                     self._status = (
                         RuntimeStatus.STOPPED if stopped else RuntimeStatus.FAILED
@@ -292,11 +327,19 @@ class Runtime:
                 else:
                     self._status = RuntimeStatus.STOPPED
                 raise
-            except FabricError:
-                self._status = RuntimeStatus.FAILED
+            except FabricError as error:
+                if (
+                    self._status is not RuntimeStatus.STOPPED
+                    and error.code not in _INVOCATION_REJECTION_CODES
+                ):
+                    self._status = RuntimeStatus.FAILED
                 raise
             except Exception as error:
-                self._status = RuntimeStatus.FAILED
+                if (
+                    self._status is not RuntimeStatus.STOPPED
+                    and getattr(error, "code", None) not in _INVOCATION_REJECTION_CODES
+                ):
+                    self._status = RuntimeStatus.FAILED
                 raise _runtime_error(error, stage="invoke") from error
             if absorb_result:
                 self._absorb(typed_result)
@@ -308,6 +351,7 @@ class Runtime:
         finally:
             if not invocation_claimed:
                 self._current_task = None
+            self._client._record_stopped_runtime(self)
 
     def invoke_stream(
         self,
@@ -777,14 +821,14 @@ class Runtime:
             raise _resource_snapshot_error(native, error) from error
 
     async def stop(self) -> None:
-        """Destroy an idle runtime exactly once.
+        """Stop the runtime, interrupting an active buffered invocation if needed.
 
         Repeated calls after a successful stop are no-ops. A failed runtime may
         still be stopped so its resources are released.
 
         Raises:
             FabricStateError: If the runtime is already stopping or has an
-                invocation in flight.
+                streaming invocation in flight.
             FabricNativeUnavailableError: If the native extension is missing.
             FabricRuntimeError: If native runtime shutdown fails.
         """
@@ -799,8 +843,7 @@ class Runtime:
             )
         if self._current_stream is not None and not self._current_stream._finalized:
             await self._current_stream.aclose()
-        if self._current_task is not None:
-            raise FabricStateError("cannot stop while a turn is in flight")
+        active_task = self._current_task
         if self._closing:
             raise FabricStateError("runtime shutdown is already in progress")
         self._closing = True
@@ -820,7 +863,15 @@ class Runtime:
                 stopped = True
                 return result
 
-            await _call_blocking(stop)
+            with ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="fabric-stop"
+            ) as executor:
+                await _call_blocking(stop, executor=executor)
+            if active_task is not None and active_task is not asyncio.current_task():
+                # Observe the interrupted invocation before publishing STOPPED;
+                # its error path must not overwrite the final lifecycle state.
+                while self._current_task is active_task:
+                    await asyncio.sleep(0.01)
         except asyncio.CancelledError as error:
             self._status = RuntimeStatus.STOPPED if stopped else RuntimeStatus.FAILED
             stop_error = error
@@ -837,6 +888,7 @@ class Runtime:
             self._status = RuntimeStatus.STOPPED
         finally:
             self._closing = False
+            self._client._record_stopped_runtime(self)
             try:
                 await self._deregister_requests()
             except Exception as cleanup_error:
@@ -875,6 +927,12 @@ class Runtime:
                 await self._collector.aclose()
 
     def _absorb(self, result: RunResult) -> None:
+        identity = (result.runtime_id, result.invocation_id, result.request_id)
+        if any(
+            (item["runtime_id"], item["invocation_id"], item["request_id"]) == identity
+            for item in self._invocations
+        ):
+            return
         self._invocations.append(
             {
                 "request_id": result.request_id,
@@ -972,24 +1030,53 @@ def _run_request_payload(
     return payload
 
 
+def _retain_runtime_evidence(
+    error: FabricError, observations: Mapping[str, Any]
+) -> None:
+    """Keep obtained lifecycle facts beside any evidence already on the error."""
+    existing = error.details.get("runtime_evidence")
+    error.details["runtime_evidence"] = {
+        **(existing if isinstance(existing, dict) else {}),
+        **observations,
+    }
+
+
 async def _run_native_lifecycle(
     native: Any,
     plan: Mapping[str, Any],
     request: Mapping[str, Any],
 ) -> dict[str, Any]:
+    observations = {"request_id": request.get("request_id")}
+    cleanup_runtime_handle: dict[str, Any] | None = None
+
     def run() -> dict[str, Any]:
+        nonlocal cleanup_runtime_handle
         plan_json = json.dumps(dict(plan))
         try:
             runtime = json.loads(native.start_runtime(plan_json))
-        except FabricError:
+        except FabricError as error:
+            cleanup_runtime_handle = getattr(
+                error, "_fabric_cleanup_runtime_handle", None
+            )
+            _retain_runtime_evidence(error, observations)
             raise
         except Exception as error:
-            raise _runtime_error(error, stage="start") from error
+            cleanup_runtime_handle = getattr(
+                error, "_fabric_cleanup_runtime_handle", None
+            )
+            failure = _runtime_error(error, stage="start")
+            _retain_runtime_evidence(failure, observations)
+            raise failure from error
+        observations["runtime_id"] = runtime.get("runtime_id")
         runtime_json = json.dumps(runtime)
         result: dict[str, Any] | None = None
-        invoke_error: Exception | None = None
+        invoke_error: FabricError | None = None
         try:
             try:
+                if runtime.get("environment", {}).get("provider") == "local":
+                    native._begin_run_result(
+                        plan_json, runtime_json, json.dumps(dict(request))
+                    )
                 result = json.loads(
                     native.invoke_runtime(
                         plan_json, runtime_json, json.dumps(dict(request))
@@ -1003,28 +1090,107 @@ async def _run_native_lifecycle(
                 raise invoke_error from error
             return result
         finally:
+            result_changed = False
+            cleanup = "completed"
+            stop_error: Exception | None = None
             try:
                 stop_events = json.loads(native.stop_runtime(plan_json, runtime_json))
             except Exception as error:
+                stop_error = error
+                cleanup = "failed"
+                if _runtime_error(error, stage="stop").code == "cleanup_unconfirmed":
+                    cleanup_runtime_handle = runtime
                 if invoke_error is None:
                     if result is None:
                         raise
                     if result.get("status") == "succeeded":
+                        result_changed = True
+                        stop_error = _runtime_error(error, stage="stop")
                         result["status"] = "failed"
                         result["error"] = {
                             "stage": "stop",
-                            "code": _runtime_error(error, stage="stop").code
-                            or "runtime_stop_failed",
+                            "code": stop_error.code or "runtime_stop_failed",
                             "message": str(error) or "runtime shutdown failed",
                             "retryable": False,
+                            "metadata": stop_error.details,
                         }
                 stop_events = []
-            if result is not None and isinstance(stop_events, list):
+            if result is not None and isinstance(stop_events, list) and stop_events:
                 result.setdefault("events", []).extend(stop_events)
+                result_changed = True
+            limits = plan.get("config", {}).get("runtime", {}).get("response_limits")
+            if result is not None and result_changed and limits is not None:
+                finalized = json.loads(
+                    native.finalize_run_result(
+                        json.dumps(result),
+                        limits.get("max_response_bytes", 4 * 1024 * 1024),
+                    )
+                )
+                result.clear()
+                result.update(finalized)
+            observations.update(
+                events=stop_events if isinstance(stop_events, list) else [],
+                cleanup=cleanup,
+            )
+            if result is not None:
+                observations["partial_result"] = result
+                if runtime.get("environment", {}).get("provider") == "local":
+                    try:
+                        native._save_run_result(
+                            plan_json, runtime_json, json.dumps(result)
+                        )
+                    except Exception as error:
+                        failure = FabricRuntimeError(
+                            "The final invocation result could not be saved.",
+                            stage="result",
+                            code="result_storage_failed",
+                        )
+                        _retain_runtime_evidence(failure, observations)
+                        raise failure from error
+            if cleanup_runtime_handle is not None:
+                failure = invoke_error or FabricRuntimeError(
+                    "Runtime cleanup is unconfirmed; retry cleanup_runtime.stop().",
+                    stage="stop",
+                    code="cleanup_unconfirmed",
+                )
+                failure._fabric_cleanup_runtime_handle = runtime
+                _retain_runtime_evidence(failure, observations)
+                if invoke_error is None:
+                    raise failure from stop_error
+            if invoke_error is not None:
+                if runtime.get("environment", {}).get("provider") == "local":
+                    try:
+                        native._finish_failed_run_result(
+                            plan_json,
+                            runtime_json,
+                            json.dumps(dict(request)),
+                            json.dumps(
+                                stop_events if isinstance(stop_events, list) else []
+                            ),
+                        )
+                    except Exception as error:
+                        failure = FabricRuntimeError(
+                            "The final invocation result could not be saved.",
+                            stage="result",
+                            code="result_storage_failed",
+                        )
+                        _retain_runtime_evidence(failure, observations)
+                        raise failure from error
+                # Keep obtained identity and cleanup evidence beside the original
+                # exception. A protocol failure is not a normalized invocation.
+                _retain_runtime_evidence(invoke_error, observations)
 
     try:
         return await _call_blocking(run)
-    except FabricError:
+    except asyncio.CancelledError as error:
+        # _call_blocking waits for native cleanup before propagating cancellation.
+        error._fabric_runtime_evidence = dict(observations)
+        if cleanup_runtime_handle is not None:
+            error._fabric_cleanup_runtime_handle = cleanup_runtime_handle
+        raise
+    except FabricError as error:
+        if cleanup_runtime_handle is not None:
+            error._fabric_cleanup_runtime_handle = cleanup_runtime_handle
         raise
     except Exception as error:
         raise _runtime_error(error, stage="run") from error
@@ -1050,10 +1216,28 @@ def _resource_snapshot_error(native: Any, error: Exception) -> FabricRuntimeErro
     return _runtime_error(error, stage="resource_snapshot")
 
 
-async def _call_blocking(func: Any) -> Any:
-    worker = asyncio.create_task(asyncio.to_thread(func))
+async def _call_blocking(
+    func: Any, *, executor: ThreadPoolExecutor | None = None
+) -> Any:
+    def call() -> tuple[Any, TimeoutError | None]:
+        try:
+            return func(), None
+        except TimeoutError as error:
+            # Python 3.11/3.12's executor bridge recreates TimeoutError, losing
+            # its details. Carry the original as a result across that boundary.
+            return None, error
+
+    if executor is None:
+        worker = asyncio.create_task(asyncio.to_thread(call))
+    else:
+        worker = asyncio.ensure_future(
+            asyncio.get_running_loop().run_in_executor(executor, call)
+        )
     try:
-        return await asyncio.shield(worker)
+        result, timeout_error = await asyncio.shield(worker)
+        if timeout_error is not None:
+            raise timeout_error
+        return result
     except asyncio.CancelledError as cancelled:
         # Re-awaiting shield in a cancelled task can prevent the worker result
         # from becoming observable, so let the event loop finish it first.

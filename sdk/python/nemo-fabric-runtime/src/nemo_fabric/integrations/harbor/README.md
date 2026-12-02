@@ -10,11 +10,30 @@ adapters in Harbor tasks. Harbor options select the model, harness, skills, MCP
 servers, tool policy, and telemetry; `FabricAgent` translates them into one
 typed `FabricConfig` for the task run.
 
-Harbor's `skills_dir` is a task-side collection containing `<skill_name>/SKILL.md` directories. The task runner expands its immediate entries into individual NeMo Fabric skill paths in name order, preserving explicit `config.skills.paths` and avoiding duplicate paths. An empty collection adds no skills. Missing collections and entries without a regular `SKILL.md` file fail before harness execution; skill contents are still validated by the selected adapter. Collection paths are resolved inside the task environment, relative to `fabric_config_base_dir` when not absolute, never through the host filesystem. Use matching NeMo Fabric versions on the host and in the task environment for this transport contract.
+Harbor's `skills_dir` is a task-side collection containing `<skill_name>/SKILL.md` directories. The task runner expands its immediate entries into individual NeMo Fabric skills in name order and keeps the configured skills mode: when `config.skills.directories` is set, it appends one `SkillDirectory(skill=...)` entry per task skill; otherwise it appends to `config.skills.paths`. Explicit entries are preserved and paths that resolve to an existing skill entry or path aren't added twice. An empty collection adds no skills. Missing collections and entries without a regular `SKILL.md` file fail before harness execution; skill contents are still validated by the selected adapter. Collection paths are resolved inside the task environment, relative to `fabric_config_base_dir` when not absolute, never through the host filesystem. Use matching NeMo Fabric versions on the host and in the task environment for this transport contract.
 
 Refer to the [Harbor example](../../../../../../../examples/harbor/README.md)
 for runnable SWE-Bench commands, configuration variations, reward checks, and
 Relay artifacts.
+
+## Complete Model Configuration
+
+Use `fabric_model_config` for a complete public [`ModelConfig`](https://github.com/NVIDIA/NeMo-Fabric/blob/main/sdk/python/nemo-fabric-runtime/src/nemo_fabric/models.py), including `max_tokens`, `temperature`, `top_p`, `settings`, and adapter-declared top-level extensions. The selected descriptor determines which fields the adapter supports. Unknown fields and invalid values fail host preflight. This option requires host descriptor metadata from the matching catalog or `fabric_adapter_descriptor`.
+
+For programmatic jobs on Harbor 0.24, set `AgentConfig.kwargs["fabric_model_config"]` to `model.model_dump(mode="json")` and include the selected `fabric_adapter_id` in the same kwargs mapping. That Harbor version can reject job resume when a kwarg retains a typed Pydantic object because its saved defaults differ. Direct `FabricAgent` construction also accepts a `ModelConfig` instance.
+
+For example, after installing the matching Pi adapter and harness in your task image, configure an unknown model with Pi's top-level catalog metadata:
+
+```bash
+harbor run --path ./task --agent-import-path nemo_fabric.integrations.harbor.fabric_agent:FabricAgent \
+  --ak fabric_adapter_id=nvidia.fabric.pi \
+  --ak 'fabric_model_config={"provider":"openai","model":"example/custom-model","base_url":"https://model.example.com/v1","api_key_env":"MODEL_API_KEY","api":"openai-completions","context_window":32768,"max_tokens":2048,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}' \
+  --ae 'MODEL_API_KEY=${MODEL_API_KEY}'
+```
+
+Replace the model ID, endpoint, and limits with your served model's values. The host and task must use compatible NeMo Fabric packages and descriptor metadata. Pi's `api`, `context_window`, `input`, and `cost` are top-level extensions; putting them under `settings` is invalid. Set all four cost rates to the model's known per-million-token prices; use zero only for a model you explicitly treat as unpriced. Descriptor admission validates supplied fields. Pi's installed catalog membership and completeness checks for unknown models remain startup checks; native catalog models can inherit their metadata.
+
+Existing `--model`, `fabric_model_provider`, `fabric_model_base_url`, `fabric_model_api_key_env`, and `fabric_model_settings` calls remain supported. When combined with `fabric_model_config`, each explicitly supplied duplicate must equal the corresponding field in the complete object; conflicts are errors. The complete object's provider is explicit, with no provider inference or field merging. Keep credentials in Harbor's managed environment and name them with `api_key_env`; inline keys and credentials in endpoint URLs are rejected.
 
 ## Model Provider
 
@@ -58,17 +77,19 @@ Deploy matching bridge and runner versions: a runner predating name-only transpo
 
 The task runner writes normalized evidence before exiting nonzero for failed or cancelled runs. The bridge downloads that evidence before reporting a Harbor execution failure or cancellation, including when the runner exits nonzero. A completed answer can still receive verifier reward zero; verifier scoring is not an execution failure. A missing or malformed result does not hide an available process failure.
 
-Lifecycle failures before a normalized result is available produce a separate
-`runner_error` record. Core host-operation deadlines (`host_timeout`) use code
-`timeout`. The bridge classifies only this canonical code as a deadline, whether
-it appears in a runner error or normalized result, and raises `TimeoutError`,
-which Harbor translates into `AgentTimeoutError`. Cancellation takes precedence.
-An invocation with status `cancelled` becomes a trial execution error and retains
-its normalized status; it does not interrupt the Harbor job. Actual orchestration
-cancellation still propagates as `asyncio.CancelledError`.
-The bridge does not
-inspect harness IDs, native error-code lists, or diagnostic text. Other
-adapter-specific timeout codes are not automatically reclassified.
+Lifecycle failures before a normalized result is available produce a separate `runner_error` record. Core host-operation deadlines (`host_timeout`) and adapter lifecycle deadlines reported with canonical code `timeout` retain the lifecycle stage and structured `details`. Runtime deadlines include `owner: "fabric_runtime"`, `timeout_seconds`, and `cause_code: "host_timeout"`. Adapters normalize native execution deadlines at their boundary, with their own owner, limit, and native cause; the bridge does not inspect harness IDs, native error-code lists, or diagnostic text.
+
+Only canonical `timeout` failures at stage `invoke` raise Harbor's `AgentTimeoutError` and remain eligible for verification. Startup and shutdown deadlines, ordinary runtime failures, and configuration errors raise `RuntimeError` and skip verification. Equivalent runtime and adapter invocation deadlines use the same policy. The verifier still owns the reward.
+
+Harbor versions with [phase timeout ownership](https://github.com/harbor-framework/harbor/pull/3376) preserve the inner exception and its actual deadline. Older Harbor versions catch all nested `TimeoutError` subclasses and can still overwrite the trial exception message with their outer budget, even when that budget did not expire. The downloaded NeMo Fabric evidence retains the original deadline and cause in either case; this NeMo Fabric change alone does not fix Harbor's phase ownership.
+
+Cancellation takes precedence. An invocation with status `cancelled` becomes a trial execution error and retains its normalized status; it does not interrupt the Harbor job. Actual orchestration cancellation still propagates as `asyncio.CancelledError`.
+
+Raised lifecycle failures retain an optional versioned `evidence` object beside `runner_error`. It records only obtained identities, cleanup events, selected software evidence, validated persisted stats and artifact references. Each dimension has explicit coverage; missing usage and cost remain unknown, and absent samples are not reconstructed. A result obtained before a later publication failure is retained as `partial_result`, without changing the failure into a successful run. Partial usage remains evidence and does not populate Harbor's final accounting totals.
+
+The envelope limits inline evidence to 256 KiB, artifact and telemetry references to 64 entries each, and lifecycle events to 256. Malformed optional observations are marked invalid while the original runner error and valid sibling observations remain available. Stats recovery reads only a matching invocation summary under the obtained runtime's configured artifact root; it does not parse raw invocation payloads or scan shared temporary storage. Sampling-disabled failures can therefore lack persisted stats. Abrupt process termination can prevent any failure envelope from being written.
+
+Use matching host bridge and task runner versions when enabling this transport. The new consumer accepts legacy error-only documents. Older consumers reject the new optional field rather than silently interpreting an incompatible failure document.
 
 ## Finalized Telemetry Artifacts
 
@@ -86,6 +107,12 @@ The integration projects normalized `RunResult.usage` into Harbor's `AgentContex
 
 **Reporting limitation:** Native Harbor trial and job totals sum available values and skip unknown fields. A displayed total can therefore omit usage or cost from steps or trials with unknown values. Do not interpret these aggregates as complete benchmark usage or expenditure when any contributing value is unknown.
 
+## Config Bundles And Discovery
+
+Set `fabric_config_bundle` to upload a host directory to `fabric_config_target` (default: `/tmp/nemo-fabric-config`). The task-side target becomes the configuration base directory. A bundle can contain only installation assets; it does not require an empty `adapters` directory.
+
+When the bundle contains an `adapters` directory, the bridge prepends `adapters` to discovery. An `adapters` child that is a file is invalid. Explicit `fabric_discovery_paths` are preserved in order and resolved inside the task against the configuration base directory, including when the bundle has no adapters. Relative adapter executables retain their descriptor-directory resolution. Missing explicit discovery paths and malformed descriptors still fail during task-side planning.
+
 ## Host Admission And Task Execution
 
 The `nemo-fabric[harbor]` extra installs a matching
@@ -93,8 +120,7 @@ The `nemo-fabric[harbor]` extra installs a matching
 descriptor metadata, not executable adapters. The host does not need to install
 each harness SDK to derive the agent's instance capabilities.
 
-`FabricAgent` uses the shared `inspect_adapter()` API and the existing native
-planner to validate the requested configuration. Skills and MCP support come
+`FabricAgent` uses the shared `inspect_adapter()` API to validate supplied descriptor values in memory, including descriptor `config_schema` constraints such as NOOA's required workflow and Deep Agents' explicit local-shell tool policy. It checks `result.issues` and rejects incompatibilities before consuming `result.capability_profile`. Standalone callers must also check issues, and must invoke inspection before scheduling or installation when they need pre-deployment admission. Installed dependencies, Pi native catalog membership, credentials, and endpoint health remain runtime checks. Skills and MCP support come
 from the descriptor's accepted configuration sections. ATIF requires a selected
 provider that declares ATIF output; Relay also requires an explicitly enabled,
 unambiguous observability component. These are admission claims, not proof that

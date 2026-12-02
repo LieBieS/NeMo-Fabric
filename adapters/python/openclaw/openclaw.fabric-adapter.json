@@ -3,10 +3,35 @@
   "adapter_id": "nvidia.fabric.openclaw",
   "adapter_kind": "python",
   "runner": {
-    "module": "nemo_fabric_adapters.openclaw.adapter"
+    "module": "nemo_fabric_adapters.openclaw.adapter",
+    "stop_timeout_seconds": 30
   },
   "settings_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$defs": {
+      "pluginEntry": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Turn the plugin on or off. true makes start fail unless OpenClaw loads it."
+          },
+          "config": {
+            "type": "object",
+            "description": "The plugin's own configuration, checked by OpenClaw against the plugin's schema."
+          },
+          "hooks": {
+            "type": "object",
+            "properties": {
+              "allowConversationAccess": {"type": "boolean"},
+              "allowPromptInjection": {"type": "boolean"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    },
     "type": "object",
     "properties": {
       "openclaw_command": {
@@ -18,7 +43,8 @@
         "type": "string",
         "minLength": 1,
         "default": "default",
-        "description": "OpenClaw agent selected for NeMo Fabric-originated invocations."
+        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$",
+        "description": "OpenClaw agent selected for SDK invocations and managed native clients."
       },
       "channel_config": {
         "type": "object",
@@ -64,17 +90,67 @@
         "additionalProperties": false,
         "description": "Inclusive consumer-allocated port range. The adapter selects a Gateway base port whose complete derived footprint through base + 110 fits within the range. When omitted, the adapter selects an available local range."
       },
+      "interfaces": {
+        "type": "object",
+        "properties": {
+          "dashboard": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": true,
+                "description": "Serve the Control UI. A present dashboard is on unless this is false."
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65425,
+                "description": "Exact loopback Gateway base port, which serves the Control UI. Start fails if it or port + 2 is in use. OpenClaw allocates browser ports through port + 110 on demand, so keep that range free. Can't be combined with port_range."
+              },
+              "public_origins": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^https?://[^/\\s?#@]+$"
+                },
+                "uniqueItems": true,
+                "default": [],
+                "description": "Additional browser HTTP(S) origins. OpenClaw also permits loopback origins; the token is always required."
+              }
+            },
+            "required": [
+              "port"
+            ],
+            "additionalProperties": false,
+            "description": "OpenClaw's Control UI. After the Gateway starts, the adapter writes its sign-in token to <state_dir>/interfaces/dashboard.token with runtime.keep_state, or <artifact root>/.fabric/openclaw/runtimes/<runtime-id>/interfaces/dashboard.token for ephemeral state."
+          },
+          "terminal": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": true
+              }
+            },
+            "additionalProperties": false,
+            "description": "Attach the native terminal to the existing Gateway. No terminal port; publishes a private executable launcher and terminal.running marker."
+          }
+        },
+        "additionalProperties": false,
+        "description": "Native interfaces served by a managed runtime. Services reject interfaces."
+      },
       "startup_timeout_seconds": {
         "type": "number",
         "exclusiveMinimum": 0,
-        "default": 30,
-        "description": "Maximum time to wait for the OpenClaw Gateway to become ready."
+        "maximum": 75,
+        "default": 60,
+        "description": "One deadline for all of start, from checking the OpenClaw command to the Gateway becoming ready, within NeMo Fabric's 90-second start limit."
       },
       "shutdown_timeout_seconds": {
         "type": "number",
         "exclusiveMinimum": 0,
-        "default": 5,
-        "description": "Maximum graceful Gateway shutdown time before forced termination."
+        "default": 15,
+        "description": "Maximum graceful Gateway shutdown time before forced termination. NeMo Fabric allows 30 seconds for the complete adapter stop. Leave time for cleanup within that limit."
       },
       "connect_timeout_seconds": {
         "type": "number",
@@ -86,7 +162,163 @@
         "type": "number",
         "exclusiveMinimum": 0,
         "description": "Timeout between response bytes from the local OpenClaw Gateway. When unset, the invocation timeout bounds the response."
+      },
+      "agents": {
+        "type": "object",
+        "properties": {
+          "defaults": {
+            "type": "object",
+            "properties": {
+              "heartbeat": {
+                "type": "object",
+                "properties": {
+                  "every": {
+                    "type": "string",
+                    "pattern": "^(?:[0-9]+(?:\\.[0-9]+)?(?:ms|s|m|h|d))+$",
+                    "description": "Native recurring heartbeat interval, such as 30m or 1h30m. Units are required; 0m disables the recurring cadence but not event-driven turns."
+                  }
+                },
+                "additionalProperties": false
+              },
+              "compaction": {
+                "type": "object",
+                "properties": {
+                  "memoryFlush": {
+                    "type": "object",
+                    "properties": {
+                      "enabled": {
+                        "type": "boolean",
+                        "description": "Whether OpenClaw runs its pre-compaction memory flush turn. This does not stop compaction itself."
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "description": "Native OpenClaw agents.defaults controls for NeMo Fabric-owned Gateways. Only authored fields are written; attached Gateways reject them."
+      },
+      "tools": {
+        "type": "object",
+        "properties": {
+          "exec": {
+            "type": "object",
+            "properties": {
+              "notifyOnExit": {
+                "type": "boolean",
+                "description": "Whether OpenClaw emits a system event and heartbeat when a backgrounded exec process exits."
+              }
+            },
+            "additionalProperties": false
+          },
+          "toolSearch": {
+            "type": "boolean",
+            "description": "Whether OpenClaw compacts large tool catalogs behind search tools."
+          },
+          "codeMode": {
+            "type": "boolean",
+            "description": "Whether OpenClaw Code Mode is enabled. Code Mode can take precedence over tool search."
+          },
+          "web": {
+            "type": "object",
+            "properties": {
+              "fetch": {
+                "type": "object",
+                "properties": {
+                  "ssrfPolicy": {
+                    "type": "object",
+                    "properties": {
+                      "allowRfc2544BenchmarkRange": {
+                        "type": "boolean",
+                        "description": "Whether web_fetch, image, and pdf may connect to addresses in 198.18.0.0/15. Set it only behind a fake-IP proxy that owns that range and enforces its own destination policy."
+                      },
+                      "allowIpv6UniqueLocalRange": {
+                        "type": "boolean",
+                        "description": "Whether web_fetch, image, and pdf may connect to addresses in fc00::/7. Set it only behind a fake-IP proxy that owns that range and enforces its own destination policy."
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "description": "Native OpenClaw tools controls for NeMo Fabric-owned Gateways, merged with the allow and deny lists generated from NeMo Fabric's normalized top-level tools. Only authored fields are written; attached Gateways reject them."
+      },
+      "plugins": {
+        "type": "object",
+        "properties": {
+          "bundled": {
+            "type": "object",
+            "properties": {
+              "entries": {
+                "type": "object",
+                "properties": {
+                  "fabric-shared-config": false,
+                  "memory-core": {
+                    "$ref": "#/$defs/pluginEntry",
+                    "properties": {
+                      "config": {
+                        "type": "object",
+                        "properties": {
+                          "dreaming": {
+                            "type": "object",
+                            "properties": {
+                              "enabled": {
+                                "type": "boolean",
+                                "description": "Whether the memory-core plugin runs scheduled dreaming."
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "propertyNames": {"minLength": 1},
+                "additionalProperties": {"$ref": "#/$defs/pluginEntry"},
+                "description": "Plugins that ship with OpenClaw, keyed by plugin id. With enabled set to true, start fails unless OpenClaw loads the plugin."
+              }
+            },
+            "additionalProperties": false,
+            "description": "Plugins that ship with OpenClaw."
+          },
+          "external": {
+            "type": "object",
+            "properties": {
+              "paths": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "uniqueItems": true,
+                "description": "Plugin folders OpenClaw loads, each with its built code and node_modules, such as plugins mounted on a volume. Relative paths are resolved from the NeMo Fabric base directory; start fails if one doesn't exist."
+              },
+              "entries": {
+                "type": "object",
+                "properties": {"fabric-shared-config": false},
+                "propertyNames": {"minLength": 1},
+                "additionalProperties": {"$ref": "#/$defs/pluginEntry"},
+                "description": "Plugins from those folders, keyed by plugin id. A path alone doesn't enable a plugin; with enabled set to true, start fails unless OpenClaw loads it."
+              }
+            },
+            "additionalProperties": false,
+            "description": "Plugins with user-prepared code and dependencies."
+          }
+        },
+        "additionalProperties": false,
+        "description": "OpenClaw plugins for NeMo Fabric-owned Gateways, translated to OpenClaw's native plugins section. A plugin id may appear in only one section, and fabric-shared-config is reserved for the adapter. Attached Gateways reject plugin settings."
       }
+    },
+    "dependentSchemas": {
+      "port_range": {"properties": {"interfaces": {"properties": {"dashboard": false}}}}
     },
     "additionalProperties": false
   },
@@ -116,6 +348,30 @@
     "additionalProperties": false
   },
   "extension_schemas": {
+    "model": {
+      "type": "object",
+      "properties": {
+        "api": {
+          "type": "string",
+          "enum": [
+            "openai-completions",
+            "openai-responses",
+            "openai-chatgpt-responses",
+            "anthropic-messages",
+            "google-generative-ai",
+            "google-interactions",
+            "google-vertex",
+            "github-copilot",
+            "bedrock-converse-stream",
+            "ollama",
+            "pi-messages",
+            "azure-openai-responses"
+          ],
+          "description": "OpenClaw's request adapter for the custom provider at base_url, written as models.providers.<provider>.api. Requires base_url; when omitted, the custom provider uses openai-completions."
+        }
+      },
+      "additionalProperties": false
+    },
     "usage": {
       "type": "object",
       "properties": {
@@ -154,6 +410,7 @@
       "models.top_p",
       "models.max_tokens",
       "instructions.system",
+      "runtime.keep_state",
       "tools.enabled",
       "tools.blocked",
       "mcp",
@@ -161,7 +418,42 @@
     ],
     "system_instruction_modes": ["replace"]
   },
+  "skills": {
+    "directory_loading": {
+      "supported_entries": ["skill", "folder"],
+      "skill_file": "SKILL.md",
+      "discovery": {
+        "traversal": "recursive",
+        "nested_skills": "stop_at_skill",
+        "depth_limit": {"kind": "adapter_defined"}
+      },
+      "parsing": {
+        "required_frontmatter_fields": ["description"],
+        "name_fallback": "directory_name",
+        "frontmatter_errors": "reject"
+      }
+    },
+    "bundled": {
+      "default": "enabled",
+      "supports_enable": true,
+      "supports_disable": true,
+      "supports_include": true,
+      "supports_exclude": true
+    },
+    "duplicates": {
+      "supported_policies": ["reject", "first_wins", "last_wins"],
+      "native": "A higher OpenClaw source wins: workspace skills, then state-folder skills, then shipped skills, then skills.directories. Between skills.directories entries the later entry wins.",
+      "name_source": "frontmatter"
+    }
+  },
+  "plugins": {
+    "bundled": {"supports_enable": true, "supports_disable": true},
+    "external": {"requires_explicit_enable": true, "provisions_dependencies": false},
+    "agent_installed": {"requires_keep_state": true},
+    "duplicates": {"supported_policies": ["reject"]}
+  },
   "capabilities": {
+    "session_resume": true,
     "service": true,
     "metadata": {"service_health_checks": ["live", "active", "ready"], "health_checks": ["live", "active", "ready"]},
     "streaming": false,

@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -21,7 +22,10 @@ from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
+
+import tomli_w
 
 from openai_codex import (
     ApprovalMode,
@@ -38,7 +42,12 @@ from openai_codex.generated.v2_all import (
     McpAuthStatus,
     McpServerOauthLoginCompletedNotification,
     McpServerOauthLoginResponse,
+    McpServerStartupState,
+    McpServerStatusUpdatedNotification,
+    SkillMetadata,
+    SkillsConfigWriteResponse,
     SkillsExtraRootsSetResponse,
+    SkillsListResponse,
     ThreadReadResponse,
 )
 from openai_codex.types import Personality, ReasoningEffort, TurnStatus
@@ -56,6 +65,7 @@ from nemo_fabric_adapter_contract.models import McpOAuth2Config
 from nemo_fabric_adapter_contract.models import McpServiceAccountConfig
 from nemo_fabric_adapter_contract.models import RuntimeContext
 from nemo_fabric_adapters.common import instructions as common_instructions
+from nemo_fabric_adapters.common import mcp_availability
 import nemo_fabric_adapters.common.relay_gateway as relay_gateway
 from nemo_fabric_adapters.common.relay_http import (
     RelayHttpModelError,
@@ -68,6 +78,7 @@ from nemo_fabric_adapters.common import lifecycle
 
 
 INTERRUPT_TIMEOUT_SECONDS = 5.0
+MCP_STARTUP_STATUS_METHOD = "mcpServer/startupStatus/updated"
 CLOCK_RESOLUTION_SECONDS = time.get_clock_info("monotonic").resolution
 SANDBOXES = {
     "read-only": Sandbox.read_only,
@@ -207,18 +218,23 @@ def request_prompt(request: AgentRunRequest) -> str:
     return value
 
 
+def _mcp_transport(transport: str) -> str:
+    """Return the adapter's normalized spelling of an MCP transport."""
+    return transport.strip().lower().replace("_", "-")
+
+
 def _native_mcp_servers(config: AgentConfig) -> dict[str, dict[str, Any]]:
+    """Translate Fabric MCP servers into Codex ``mcp_servers`` configuration."""
     servers = config.mcp.servers if config.mcp else {}
     result: dict[str, dict[str, Any]] = {}
     for name, server in sorted(servers.items()):
-        transport = server.transport
         target = os.path.expandvars(server.url).strip()
         if not target:
             raise AdapterConfigError(
                 "codex_invalid_configuration",
                 f"MCP server {name} URL is required",
             )
-        normalized_transport = transport.strip().lower().replace("_", "-")
+        normalized_transport = _mcp_transport(server.transport)
         if normalized_transport == "stdio":
             result[name] = {
                 "command": target,
@@ -345,6 +361,110 @@ async def _register_skill_roots(codex: AsyncCodex, skill_paths: list[Path]) -> N
     )
 
 
+def _explicit_skill_discovery(config: AgentConfig) -> bool:
+    mode = _settings(config).get("skill_discovery", "native")
+    if mode not in ("native", "explicit"):
+        raise AdapterConfigError(
+            "codex_invalid_configuration", "skill_discovery must be native or explicit"
+        )
+    if mode == "native":
+        return False
+    if _selected_model_config(config).api_key_env is None:
+        raise AdapterConfigError(
+            "codex_invalid_configuration",
+            "explicit skill discovery requires models.<name>.api_key_env for a private Codex home",
+        )
+    if _settings(config).get("config_overrides"):
+        raise AdapterConfigError(
+            "codex_invalid_configuration",
+            "explicit skill discovery does not support Codex config_overrides",
+        )
+    return True
+
+
+# Both skills/list and the thread must use the same discovery controls.
+_EXPLICIT_SKILL_CONFIG = {
+    "skills": {"bundled": {"enabled": False}, "include_instructions": True},
+    "features": {
+        "plugins": False,
+        "executor_capability_discovery": False,
+        "skip_host_skill_discovery": False,
+        "multi_agent": False,
+        "multi_agent_v2": {"enabled": False},
+    },
+    "orchestrator": {"skills": {"enabled": False}},
+}
+
+
+async def _skill_inventory(
+    codex: AsyncCodex, cwd: Path, allowed: frozenset[Path], *, configure: bool = False
+) -> list[dict[str, str]]:
+    request = getattr(getattr(codex, "_client", None), "request", None)
+    if not callable(request):
+        raise AdapterConfigError(
+            "codex_skill_inventory_unverified",
+            "The pinned Codex app-server skill inventory requests are unavailable",
+        )
+
+    async def enabled() -> list[SkillMetadata]:
+        response = await request(
+            "skills/list",
+            {"cwds": [str(cwd)], "forceReload": True},
+            response_model=SkillsListResponse,
+        )
+        if (
+            len(response.data) != 1
+            or Path(response.data[0].cwd).resolve() != cwd.resolve()
+            or response.data[0].errors
+        ):
+            raise AdapterConfigError(
+                "codex_skill_inventory_unverified",
+                "Codex could not resolve a complete skill inventory for the workspace",
+            )
+        return [skill for skill in response.data[0].skills if skill.enabled]
+
+    try:
+        skills = await enabled()
+        if configure:
+            rejected = [
+                skill
+                for skill in skills
+                if Path(skill.path.root).resolve() not in allowed
+            ]
+            for skill in rejected:
+                await request(
+                    "skills/config/write",
+                    {"path": skill.path.root, "enabled": False},
+                    response_model=SkillsConfigWriteResponse,
+                )
+            if rejected:
+                skills = await enabled()
+        paths = [Path(skill.path.root).resolve() for skill in skills]
+    except TimeoutError:
+        raise
+    except (CodexError, ValueError, OSError) as error:
+        raise AdapterConfigError(
+            "codex_skill_inventory_unverified",
+            "Codex could not configure or read the explicit skill inventory",
+        ) from error
+    names = [skill.name for skill in skills]
+    if (
+        set(paths) != allowed
+        or len(paths) != len(allowed)
+        or len(set(names)) != len(names)
+        or any(skill.plugin_id is not None for skill in skills)
+    ):
+        raise AdapterConfigError(
+            "codex_skill_inventory_mismatch",
+            "Codex enabled skills differ from the configured paths or have ambiguous names. "
+            "Check the skill paths or start a fresh runtime after changing the workspace inventory.",
+        )
+    return [
+        {"name": skill.name, "origin": "external"}
+        for skill in sorted(skills, key=lambda s: s.name)
+    ]
+
+
 def _mcp_oauth_servers(
     config: AgentConfig,
 ) -> dict[str, McpOAuth2Config]:
@@ -367,6 +487,100 @@ def _codex_protocol_client(codex: AsyncCodex) -> Any:
             "Codex SDK does not expose the required MCP OAuth requests",
         )
     return client
+
+
+def _codex_global_notifications(codex: AsyncCodex) -> queue.Queue[Any] | None:
+    """Return the SDK queue of app-server notifications not scoped to a turn.
+
+    Returns ``None`` when the SDK does not expose it; the runtime then runs
+    without reporting unavailable MCP servers instead of failing to start.
+    """
+
+    sync_client = getattr(getattr(codex, "_client", None), "_sync", None)
+    router = getattr(sync_client, "_router", None)
+    notifications = getattr(router, "_global_notifications", None)
+    if not isinstance(notifications, queue.Queue):
+        print(
+            "NeMo Fabric Codex: this Codex SDK does not expose MCP startup "
+            "status; unavailable MCP servers are not reported",
+            file=sys.stderr,
+        )
+        return None
+    return notifications
+
+
+class CodexMcpStartupStatuses:
+    """Track the startup status Codex reports for each configured MCP server.
+
+    Codex starts the configured servers itself when the thread starts and
+    leaves out the tools of servers that fail, so the runtime keeps running.
+    Each server's outcome arrives as an ``mcpServer/startupStatus/updated``
+    notification for the thread; this keeps the latest one per server.
+    """
+
+    def __init__(
+        self,
+        thread_id: str,
+        transports: dict[str, str],
+        notifications: queue.Queue[Any],
+    ) -> None:
+        """Track startup statuses for this thread's configured MCP servers."""
+        self._thread_id = thread_id
+        self._transports = transports
+        self._notifications = notifications
+        self._latest: dict[str, McpServerStatusUpdatedNotification] = {}
+        self._reported: set[str] = set()
+
+    def observe(self, notification: Any) -> None:
+        """Record a notification when it is a startup status for this thread."""
+
+        payload = getattr(notification, "payload", None)
+        if (
+            getattr(notification, "method", None) == MCP_STARTUP_STATUS_METHOD
+            and isinstance(payload, McpServerStatusUpdatedNotification)
+            and payload.thread_id in {None, self._thread_id}
+            and payload.name in self._transports
+        ):
+            self._latest[payload.name] = payload
+
+    def _drain(self) -> None:
+        # The SDK routes notifications that carry no turn to this queue and
+        # nothing else consumes them between invocations.
+        """Record pending startup statuses without blocking."""
+        while True:
+            try:
+                item = self._notifications.get_nowait()
+            except queue.Empty:
+                return
+            if isinstance(item, BaseException):
+                # Leave the transport failure for the next SDK waiter.
+                self._notifications.put(item)
+                return
+            self.observe(item)
+
+    def unavailable(self) -> list[dict[str, str]]:
+        """Return the configured servers whose latest startup attempt failed."""
+
+        self._drain()
+        entries = []
+        for name, status in sorted(self._latest.items()):
+            if status.status is not McpServerStartupState.failed:
+                continue
+            reason = (
+                mcp_availability.AUTHENTICATION_REQUIRED
+                if status.failure_reason is not None
+                else mcp_availability.FAILED
+            )
+            entries.append(
+                mcp_availability.unavailable_server(
+                    name, self._transports[name], reason
+                )
+            )
+        mcp_availability.warn(
+            "Codex", [entry for entry in entries if entry["name"] not in self._reported]
+        )
+        self._reported = {entry["name"] for entry in entries}
+        return entries
 
 
 async def _mcp_auth_statuses(
@@ -421,7 +635,9 @@ async def _login_mcp_server(
     scopes: list[str] | None,
     thread_id: str,
     timeout: float,
+    observe: Callable[[Any], None] | None = None,
 ) -> None:
+    """Run Codex's OAuth login for one MCP server and wait for completion."""
     params: dict[str, Any] = {
         "name": name,
         "threadId": thread_id,
@@ -458,6 +674,8 @@ async def _login_mcp_server(
                         "codex_mcp_authentication_failed",
                         f"Codex MCP OAuth login failed for server {name!r}",
                     )
+                if observe is not None:
+                    observe(notification)
     except TimeoutError as error:
         raise AdapterConfigError(
             "codex_mcp_authentication_failed",
@@ -470,7 +688,9 @@ async def _authenticate_mcp_servers(
     thread: Any,
     config: AgentConfig,
     invocation_deadline: float,
+    observe: Callable[[Any], None] | None = None,
 ) -> None:
+    """Log in to every configured OAuth MCP server that needs it."""
     oauth_servers = _mcp_oauth_servers(config)
     if not oauth_servers:
         return
@@ -506,6 +726,7 @@ async def _authenticate_mcp_servers(
                     _remaining_timeout(invocation_deadline),
                     oauth.authorization_timeout_seconds,
                 ),
+                observe=observe,
             )
     except CodexAdapterError as error:
         # asyncio fires timers up to one clock tick early, so allow that tolerance.
@@ -855,7 +1076,8 @@ def thread_config(
     mcp_servers = _native_mcp_servers(config)
     if mcp_servers:
         result["mcp_servers"] = mcp_servers
-    # Keep the pre-0.154 behavior of waiting for configured MCP servers.
+    # Keep the pre-0.154 behavior of waiting for configured MCP servers, so
+    # every startup outcome is known before a turn's result is reported.
     result["mcp_optional_startup_grace_ms"] = 0
     if callback_url := _mcp_oauth_callback_url(config):
         result["mcp_oauth_callback_url"] = callback_url
@@ -864,6 +1086,13 @@ def thread_config(
         name="harness.settings.config_overrides",
     )
     _apply_config_overrides(result, overrides)
+    if _explicit_skill_discovery(config):
+        result.update(
+            {
+                key: {**result.get(key, {}), **value}
+                for key, value in _EXPLICIT_SKILL_CONFIG.items()
+            }
+        )
     if relay is not None:
         provider = _selected_model_config(config).provider
         transport_config = (
@@ -962,6 +1191,7 @@ def validate_runtime_payload(
 
     settings = _settings(config)
     _native_skill_paths(config, base_dir)
+    _explicit_skill_discovery(config)
     fabric_runtime_id = context.runtime_id
     resolve_cwd(context, base_dir)
     selected_model(config)
@@ -1339,6 +1569,7 @@ class CodexRuntime:
     """One Codex app-server client and thread owned by a Fabric runtime."""
 
     def __init__(self) -> None:
+        """Create an unstarted runtime with no Codex client or thread."""
         self._config: AgentConfig | None = None
         self._context: RuntimeContext | None = None
         self._base_dir: str | None = None
@@ -1347,8 +1578,11 @@ class CodexRuntime:
         self._thread: Any = None
         self._relay: CodexRelaySettings | None = None
         self._gateway_process: subprocess.Popen[Any] | None = None
-        self._api_key_home: tempfile.TemporaryDirectory | None = None
+        self._private_home: tempfile.TemporaryDirectory | None = None
+        self._allowed_skill_files: frozenset[Path] | None = None
+        self._loaded_skills: list[dict[str, str]] | None = None
         self._mcp_authentication_checked = False
+        self._mcp_statuses: CodexMcpStartupStatuses | None = None
         self._unusable = False
         self._usage_totals: dict[str, int] = dict.fromkeys(USAGE_FIELDS, 0)
         self._active_invoke_task: asyncio.Task | None = None
@@ -1356,6 +1590,7 @@ class CodexRuntime:
         self._health_lock = asyncio.Lock()
 
     async def start(self, payload: dict[str, Any]) -> None:
+        """Start the Codex app-server, open the thread and track MCP startup."""
         if self._client is not None:
             raise lifecycle.LifecycleError(
                 "codex_runtime_already_started",
@@ -1378,6 +1613,8 @@ class CodexRuntime:
             model_config = _selected_model_config(agent_config)
             api_key_env = model_config.api_key_env
             api_key = None
+            explicit_skills = _explicit_skill_discovery(agent_config)
+            skill_paths = _native_skill_paths(agent_config, base_dir)
             if model_config.provider == "openai" and api_key_env is not None:
                 api_key = client_config.env.get(api_key_env)
                 if not api_key:
@@ -1385,10 +1622,11 @@ class CodexRuntime:
                         "codex_invalid_configuration",
                         f"{api_key_env} is required for Codex API-key authentication",
                     )
-                self._api_key_home = tempfile.TemporaryDirectory(
+            if api_key is not None or explicit_skills:
+                self._private_home = tempfile.TemporaryDirectory(
                     prefix="nemo-fabric-codex-"
                 )
-                private_home = Path(self._api_key_home.name).resolve()
+                private_home = Path(self._private_home.name).resolve()
                 if private_home.is_relative_to(
                     _artifact_root(context, base_dir).resolve()
                 ):
@@ -1397,6 +1635,10 @@ class CodexRuntime:
                         "Temporary Codex credential directory must be outside artifacts",
                     )
                 client_config.env["CODEX_HOME"] = str(private_home)
+                if explicit_skills:
+                    client_config.env["CODEX_SQLITE_HOME"] = str(private_home)
+                    with (private_home / "config.toml").open("wb") as file:
+                        tomli_w.dump(_EXPLICIT_SKILL_CONFIG, file)
             elif model_config.provider != "openai":
                 await asyncio.to_thread(
                     Path(client_config.env["CODEX_HOME"]).mkdir,
@@ -1407,15 +1649,42 @@ class CodexRuntime:
             self._client = client
             if api_key is not None:
                 await client.login_api_key(api_key)
-            await _register_skill_roots(
-                client, _native_skill_paths(agent_config, base_dir)
+            await _register_skill_roots(client, skill_paths)
+            allowed_skill_files = (
+                frozenset((path / "SKILL.md").resolve() for path in skill_paths)
+                if explicit_skills
+                else None
             )
+            if allowed_skill_files is not None:
+                # An explicit empty inventory still needs an initialized server.
+                if not skill_paths:
+                    await client.models()
+                await _skill_inventory(
+                    client,
+                    resolve_cwd(context, base_dir),
+                    allowed_skill_files,
+                    configure=True,
+                )
             thread = await _open_thread(
                 client,
                 agent_config,
                 context,
                 base_dir,
                 relay=relay,
+            )
+            mcp_servers = agent_config.mcp.servers if agent_config.mcp else {}
+            notifications = _codex_global_notifications(client) if mcp_servers else None
+            mcp_statuses = (
+                CodexMcpStartupStatuses(
+                    str(thread.id),
+                    {
+                        name: _mcp_transport(server.transport)
+                        for name, server in mcp_servers.items()
+                    },
+                    notifications,
+                )
+                if notifications is not None
+                else None
             )
         except CodexAdapterError as error:
             await self._cleanup_failed_start()
@@ -1438,6 +1707,8 @@ class CodexRuntime:
         self._base_dir = base_dir
         self._fabric_runtime_id = fabric_runtime_id
         self._thread = thread
+        self._allowed_skill_files = allowed_skill_files
+        self._mcp_statuses = mcp_statuses
         self._usage_totals = dict.fromkeys(USAGE_FIELDS, 0)
 
     async def check(self, level: str) -> dict[str, Any]:
@@ -1483,13 +1754,13 @@ class CodexRuntime:
                 or native._sync is not transport
                 or transport._proc is not process
                 or thread.id != thread_id
-                or self._unusable != unusable
-                or client._initialized != initialized
                 or thread._codex is not thread_owner
             ):
                 return {**result, "reason_code": "observation_changed"}
             if process.poll() is not None:
                 outcome, reason = "failed", "agent_exited"
+            elif self._unusable != unusable or client._initialized != initialized:
+                return {**result, "reason_code": "observation_changed"}
             return {
                 **result,
                 "outcome": outcome,
@@ -1566,6 +1837,7 @@ class CodexRuntime:
         request: AgentRunRequest,
         runtime_context: RuntimeContext,
     ) -> AgentRunResult:
+        """Run one Codex turn and normalize its result."""
         if (
             self._config is None
             or self._context is None
@@ -1586,12 +1858,14 @@ class CodexRuntime:
                 "codex_runtime_mismatch",
                 "Codex invocation does not match the connected runtime",
             )
+        self._loaded_skills = None
         if self._unusable:
-            return _agent_run_result(
+            return self._run_result(
                 _failure(
                     "codex_runtime_unavailable",
                     "Codex runtime cannot accept another invocation after a runtime failure",
-                )
+                ),
+                None,
             )
 
         invocation_deadline = lifecycle.invocation_deadline(runtime_context)
@@ -1605,8 +1879,30 @@ class CodexRuntime:
                     self._thread,
                     config,
                     invocation_deadline,
+                    self._mcp_statuses.observe
+                    if self._mcp_statuses is not None
+                    else None,
                 )
                 self._mcp_authentication_checked = True
+            if self._allowed_skill_files is not None:
+                deadline = asyncio.timeout_at(invocation_deadline)
+                try:
+                    async with deadline:
+                        self._loaded_skills = await _skill_inventory(
+                            self._client,
+                            resolve_cwd(context, base_dir),
+                            self._allowed_skill_files,
+                        )
+                except TimeoutError as error:
+                    self._unusable = True
+                    output = (
+                        _failure("timeout", "Codex invocation timed out")
+                        if deadline.expired()
+                        else sdk_failure(error)
+                    )
+                    if self._relay is not None:
+                        output = _relay_output(output, self._relay)
+                    return self._run_result(output, self._usage_totals)
             relay = self._relay
             atif_before = (
                 relay_artifacts.snapshot_atif_files(relay.plugin_config)
@@ -1644,7 +1940,7 @@ class CodexRuntime:
                         )
                     )
                     failure["usage"] = output.get("usage")
-                    return _agent_run_result(
+                    return self._run_result(
                         _relay_output(failure, relay, artifacts=[]), self._usage_totals
                     )
         except AdapterRelayError as error:
@@ -1657,9 +1953,24 @@ class CodexRuntime:
         self._unusable = not usable
         if self._relay is not None:
             output = _relay_output(output, self._relay)
-        return _agent_run_result(output, self._usage_totals)
+        return self._run_result(output, self._usage_totals)
+
+    def _run_result(
+        self, output: dict[str, Any], cumulative_totals: dict[str, int] | None
+    ) -> AgentRunResult:
+        # Report the current state on every result. Absent when every
+        # configured server started, so clean runs keep their shape.
+        """Build the run result, adding the current MCP availability report."""
+        if self._mcp_statuses is not None and (
+            mcp := mcp_availability.output_block(self._mcp_statuses.unavailable())
+        ):
+            output = {**output, "mcp": mcp}
+        if self._loaded_skills is not None:
+            output = {**output, "skills": {"loaded": self._loaded_skills}}
+        return _agent_run_result(output, cumulative_totals)
 
     async def stop(self) -> None:
+        """Stop the Codex client and release runtime state."""
         client = self._client
         self._client = None
         self._config = None
@@ -1667,7 +1978,10 @@ class CodexRuntime:
         self._base_dir = None
         self._thread = None
         self._fabric_runtime_id = None
+        self._allowed_skill_files = None
+        self._loaded_skills = None
         self._mcp_authentication_checked = False
+        self._mcp_statuses = None
         self._unusable = True
         self._usage_totals.clear()
 
@@ -1683,9 +1997,9 @@ class CodexRuntime:
             cleanup_error = _cleanup_relay(self._relay, self._gateway_process)
             self._relay = None
             self._gateway_process = None
-            if self._api_key_home is not None:
-                self._api_key_home.cleanup()
-                self._api_key_home = None
+            if self._private_home is not None:
+                self._private_home.cleanup()
+                self._private_home = None
 
         if isinstance(close_error, asyncio.CancelledError):
             raise close_error
@@ -1713,9 +2027,9 @@ class CodexRuntime:
         cleanup_error = _cleanup_relay(self._relay, self._gateway_process)
         self._relay = None
         self._gateway_process = None
-        if self._api_key_home is not None:
-            self._api_key_home.cleanup()
-            self._api_key_home = None
+        if self._private_home is not None:
+            self._private_home.cleanup()
+            self._private_home = None
         if cleanup_error is not None:
             LOGGER.error(
                 "Codex Relay cleanup after start failure also failed: %s",
@@ -1727,7 +2041,6 @@ def main() -> None:
     """Serve the persistent local-host lifecycle protocol."""
 
     lifecycle.serve(CodexRuntime, config_loader=AgentConfig.from_mapping)
-
 
 
 # Selected software reported by the shared lifecycle host; no dependency scan.

@@ -102,7 +102,15 @@ test("preserves real ACP session history, isolates runtime state, and uses per-i
   assert.ok(state.args.includes("litellm/local"));
   assert.ok(state.args.includes("--instructions=--instruction-text"));
   assert.ok(state.args.includes("agentConfig.backgroundTasks=false"));
+  const scheduled = [];
+  const originalSetTimeout = globalThis.setTimeout;
+  const timer = t.mock.method(globalThis, "setTimeout", (callback, milliseconds, ...args) => {
+    scheduled.push(milliseconds);
+    return originalSetTimeout(callback, milliseconds, ...args);
+  });
   const one = await first.prompt("secret-token");
+  timer.mock.restore();
+  assert.ok(!scheduled.includes(300_000), "an omitted deadline must not schedule the former five-minute cap");
   const two = await first.prompt("recall");
   assert.equal(two.text, "secret-token");
   assert.equal(one.usage.input_tokens, 11);
@@ -133,7 +141,13 @@ test("passes MCP servers into the first ACP session and cleans up on timeout", a
   const result = await session.prompt("mcp");
   assert.equal(JSON.parse(result.text)[0].name, "probe");
   await assert.rejects(session.prompt("hang", 25), {
-    code: "strands_prompt_timeout",
+    code: "timeout",
+    metadata: {
+      owner: "adapter",
+      timeout_seconds: 0.025,
+      cause_code: "strands_prompt_timeout",
+      native_code: "acp_prompt_timeout",
+    },
   });
   await session.stop();
 });
@@ -212,10 +226,11 @@ test("retains a timed-out runtime session until process cleanup succeeds", { ski
   const { pid: parent } = JSON.parse(await readFile(input.runtimeContext.environment.env.TEST_STRANDS_STATE, "utf8"));
   const { pid: child } = JSON.parse(await readFile(descendantState, "utf8"));
   const originalKill = process.kill.bind(process);
-  let failTermination = true;
+  // Deny the first stop's group signal and its fallback to the agent itself.
+  let deniedTerminations = 2;
   const kill = t.mock.method(process, "kill", (pid, signal) => {
-    if (pid === -parent && signal === "SIGTERM" && failTermination) {
-      failTermination = false;
+    if (Math.abs(pid) === parent && signal === "SIGTERM" && deniedTerminations > 0) {
+      deniedTerminations -= 1;
       throw Object.assign(new Error("termination denied"), { code: "EPERM" });
     }
     return originalKill(pid, signal);
@@ -238,7 +253,11 @@ test("retains a timed-out runtime session until process cleanup succeeds", { ski
   });
   await assert.rejects(
     runtime.invoke({ input: "hang" }, { ...input.runtimeContext, deadline_millis: Date.now() + 50 }),
-    { code: "strands_prompt_timeout" },
+    (error) =>
+      error.code === "timeout" &&
+      error.metadata?.owner === "adapter" &&
+      error.metadata?.cause_code === "strands_prompt_timeout" &&
+      error.metadata?.native_code === "acp_prompt_timeout",
   );
   originalKill(child, 0);
   await assert.rejects(runtime.invoke({ input: "next" }, input.runtimeContext), { code: "strands_not_started" });
@@ -288,4 +307,25 @@ test("health uses the owned ACP child while the prompt remains blocked", { timeo
   const stopped = await runtime.check("live");
   assert.equal(stopped.outcome, "unknown");
   assert.equal(stopped.reason_code, "runtime_unavailable");
+});
+
+test("health reports an owned ACP child exit before another invocation", { timeout: 10_000 }, async (t) => {
+  const input = await fixture(t);
+  const runtime = new StrandsAdapterRuntime(new StrandsAcpSessionFactory());
+  await runtime.start(input);
+  t.after(() => runtime.stop());
+  const { pid } = JSON.parse(await readFile(input.runtimeContext.environment.env.TEST_STRANDS_STATE, "utf8"));
+  assert.equal((await runtime.check("live")).outcome, "passed");
+  process.kill(pid, "SIGKILL");
+  const deadline = Date.now() + 2000;
+  let result;
+  do {
+    result = await runtime.check("live");
+    if (result.outcome === "failed") break;
+    assert.ok(Date.now() < deadline, "native process exit was not observed");
+    await delay(5);
+  } while (true);
+  assert.equal(result.reason_code, "agent_exited");
+  assert.equal(result.activity, "stopped");
+  assert.ok(Number.isFinite(Date.parse(result.observed_at)));
 });

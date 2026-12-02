@@ -93,8 +93,10 @@ combined.
 ### Enable Relay Telemetry and Streaming
 
 Install Relay as described in the
-[Relay installation guide](../../docs/getting-started/install.mdx#install-nemo-relay),
-and then enable Relay telemetry to collect Agent Trajectory Observability
+[Relay installation guide](../../docs/getting-started/install.mdx#install-nemo-relay).
+For `--stream`, also install `nemo-fabric[streaming]` in the SDK interpreter's environment, as described in the [runtime installation guide](../../docs/getting-started/install.mdx#install-the-nemo-fabric-runtime). When `ADAPTER_PYTHON` selects a separate environment, the SDK host still needs this streaming extra.
+
+Enable Relay telemetry to collect Agent Trajectory Observability
 Format (ATOF) stream records:
 
 ```bash
@@ -150,7 +152,7 @@ harness supports.
 Codex and Claude omit the default code-review skill; add
 `--skill-path ./skills/code-review` to retain it. Relay configurations for
 Codex, Claude, and Pi require a NeMo Relay CLI in the `>=0.9,<0.12` range.
-Pi also requires its Relay Pi extension. Deep Agents requires the `nemo-relay>=0.11,<0.12` Python package. Hermes Agent keeps `nemo-relay>=0.10,<0.11` in its separate environment. Cline does not support Relay telemetry in this initial adapter.
+Pi also requires its Relay Pi extension. Deep Agents requires the `nemo-relay>=0.11,<0.12` Python package. Hermes Agent v0.22.7 uses `nemo-relay>=0.11,<0.12`; v0.22.5 with Relay 0.10 remains supported. Hermes requires Python 3.14; use `ADAPTER_PYTHON` when the application uses another interpreter. Cline does not support Relay telemetry in this initial adapter.
 Additional requirements appear in the corresponding subsections.
 
 For example, after installing Deep Agents, this command keeps the default skill
@@ -210,7 +212,7 @@ the NeMo Fabric extra:
 
 ```bash
 pip install "openhands-sdk==1.50.0" "openhands-tools==1.50.0" \
-  "litellm==1.100.1" "mcp==1.28.1"
+  "litellm==1.100.4" "mcp==1.28.1"
 pip install "nemo-fabric[openhands]"
 ```
 
@@ -462,7 +464,7 @@ normalized reports under `.tmp/code-review-hermes/` and collects declared artifa
 into each result directory's `artifacts/` subdirectory. Set
 `OPENSHELL_CODE_REVIEW_RELAY=true` to include Hermes' NeMo Relay ATOF/ATIF
 artifacts. The image uses Python 3.14, a pinned Hermes source revision, and
-Relay 0.10; Relay is off by default.
+Relay 0.11; Relay is off by default.
 
 For a different OpenAI-compatible endpoint, set
 `OPENSHELL_CODE_REVIEW_BASE_URL` and `OPENSHELL_CODE_REVIEW_MODEL`. Set
@@ -475,3 +477,11 @@ address (for example, `10.0.0.10/32`). A local inference URL that uses an IP
 literal cannot be used directly through this OpenShell policy path.
 
 The [custom LangGraph example](../langgraph_custom_agent/README.md#run-the-custom-agent-in-openshell) uses the same SDK and launcher with an application-owned agent and dedicated adapter.
+
+### Response and artifact budgets
+
+The example's `config.runtime.response_limits` accepts the normalized
+[`ResponseLimits` configuration](../../docs/sdk/python.mdx#response-and-artifact-limits)
+for every harness, on the host or inside OpenShell. Increase the per-file and
+aggregate artifact byte budgets together when returning large screenshots.
+Check `result.status` and `result.error` before consuming output or artifact paths.

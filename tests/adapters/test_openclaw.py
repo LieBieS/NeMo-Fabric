@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -23,6 +24,7 @@ import pytest
 import httpx
 from nemo_fabric import Fabric
 from nemo_fabric import FabricConfig
+from nemo_fabric import RuntimeStatus
 from nemo_fabric.errors import FabricConfigError
 from nemo_fabric.errors import FabricRuntimeError
 from nemo_fabric_adapter_contract.models import AgentConfig
@@ -98,9 +100,44 @@ def _config(command: Path, *, with_skills: bool = False) -> AgentConfig:
     )
 
 
+def _dashboard_config(command: Path, dashboard: dict[str, object]) -> AgentConfig:
+    config = _config(command)
+    assert config.harness is not None
+    config.harness.settings["interfaces"] = {"dashboard": dashboard}
+    return config
+
+
+def _dashboard_token(base_dir: Path) -> Path:
+    return (
+        base_dir
+        / "artifacts/.fabric/openclaw/runtimes/openclaw-runtime/interfaces/dashboard.token"
+    )
+
+
+async def _start(
+    runtime: adapter.OpenClawRuntime,
+    tmp_path: Path,
+    config: AgentConfig,
+    **payload: object,
+) -> None:
+    await runtime.start(
+        {
+            "config": config,
+            "runtime_context": _context(tmp_path).to_mapping(),
+            "base_dir": str(tmp_path),
+            **payload,
+        }
+    )
+
+
 @pytest.fixture(name="mock_openclaw")
 def mock_openclaw_fixture(repo_root: Path) -> Path:
     return repo_root / "tests/_utils/mock_openclaw.py"
+
+
+@pytest.fixture(name="dashboard_port")
+def dashboard_port_fixture() -> int:
+    return adapter._select_port({})
 
 
 def test_openclaw_port_availability_checks_one_port(
@@ -181,6 +218,53 @@ def test_openclaw_rejects_invalid_port_range(settings: dict[str, object]):
 
     assert caught.value.code == "openclaw_invalid_configuration"
     assert caught.value.metadata == {"field": "harness.settings.port_range"}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param(
+            {"interfaces": {"terminal": {"port": 20_000}}}, id="terminal-has-no-port"
+        ),
+        pytest.param(
+            {"interfaces": {"dashboard": {"port": 20_000, "token": "x"}}},
+            id="unknown-field",
+        ),
+        pytest.param({"interfaces": {"dashboard": {}}}, id="missing-port"),
+        pytest.param(
+            {"interfaces": {"dashboard": {"port": 65_426}}}, id="port-too-high"
+        ),
+        pytest.param(
+            {
+                "interfaces": {"dashboard": {"port": 20_000}},
+                "port_range": {"start": 20_000, "end": 20_200},
+            },
+            id="port-range-with-dashboard",
+        ),
+        pytest.param({"startup_timeout_seconds": 76}, id="startup-timeout-too-long"),
+        pytest.param({"agent_id": "my agent"}, id="agent-id-spaces"),
+        pytest.param({"agent_id": "a" * 65}, id="agent-id-too-long"),
+        pytest.param({"agent_id": "-agent"}, id="agent-id-prefix"),
+    ],
+)
+def test_openclaw_plan_rejects_invalid_settings(
+    tmp_path: Path, settings: dict[str, object]
+):
+    config = FabricConfig.from_mapping(
+        {
+            "metadata": {"name": "openclaw-interfaces"},
+            "harness": {
+                "adapter_id": "nvidia.fabric.openclaw",
+                "resolution": "preinstalled",
+                "settings": settings,
+            },
+            "models": {"default": {"provider": "test", "model": "fabric-echo"}},
+            "environment": {"provider": "local", "workspace": "."},
+        }
+    )
+
+    with pytest.raises(FabricConfigError):
+        Fabric().plan(config, base_dir=tmp_path)
 
 
 @pytest.mark.parametrize("raw", ["2026.9.34 extra", "2026.9.34\nuntrusted suffix"])
@@ -481,6 +565,10 @@ async def test_openclaw_runtime_generates_config_invokes_and_cleans_up(
     assert generated["mcp"]["servers"]["local"]["command"] == "python"
     assert generated["mcp"]["servers"]["remote"]["transport"] == ("streamable-http")
     assert "auth" not in generated["mcp"]["servers"]["remote"]
+    assert generated["gateway"]["controlUi"] == {"enabled": False}
+    assert not (tmp_path / "artifacts").exists()
+    # The sandbox would deny OpenClaw's model catalog lookup anyway.
+    assert generated["models"]["catalogRefresh"] == {"enabled": False}
     assert not state_root.exists()
 
 
@@ -808,6 +896,7 @@ def test_openclaw_attach_rejects_deployment_owned_configuration(
 ):
     config = _config(mock_openclaw, with_skills=True)
     config.models["default"].settings["supports_usage_in_streaming"] = True
+    config.models["default"].extensions["api"] = "anthropic-messages"
     assert config.harness is not None
     config.harness.settings["channel_config"] = {
         "channels": {"telegram": {"enabled": True}},
@@ -825,6 +914,7 @@ def test_openclaw_attach_rejects_deployment_owned_configuration(
     assert caught.value.code == "openclaw_attach_configuration_unverifiable"
     assert set(caught.value.metadata["fields"]) == {
         "models.base_url",
+        "models.api",
         "models.settings.supports_usage_in_streaming",
         "tools",
         "mcp",
@@ -877,6 +967,7 @@ def test_openclaw_service_connection_without_fchmod(tmp_path: Path, monkeypatch)
         "http://127.0.0.1:18789",
         "TEST_ONLY_GATEWAY_TOKEN",
         "default",
+        None,
     )
     assert list(connection_path.parent.iterdir()) == [connection_path]
     if os.name == "posix":
@@ -1296,7 +1387,12 @@ async def test_openclaw_stop_continues_after_cleanup_failures(
     mock_process = MagicMock(spec=asyncio.subprocess.Process)
     mock_process.pid = 1234
     mock_process.returncode = None
-    mock_process.wait = AsyncMock()
+
+    async def exit_process():
+        mock_process.returncode = 0
+        return 0
+
+    mock_process.wait = AsyncMock(side_effect=exit_process)
     mock_temp_dir = MagicMock()
     log_task = asyncio.create_task(asyncio.Event().wait())
     mock_close_job = MagicMock(side_effect=OSError("close failed"))
@@ -1312,7 +1408,7 @@ async def test_openclaw_stop_continues_after_cleanup_failures(
     await runtime.stop()
 
     mock_client.aclose.assert_awaited_once_with()
-    mock_process.wait.assert_awaited_once_with()
+    mock_process.wait.assert_awaited()
     mock_close_job.assert_called_once_with(1234)
     assert log_task.cancelled()
     mock_temp_dir.cleanup.assert_called_once_with()
@@ -1321,6 +1417,579 @@ async def test_openclaw_stop_continues_after_cleanup_failures(
     assert runtime._windows_job is None
     assert runtime._log_tasks == []
     assert runtime._temp_dir is None
+
+
+@pytest.mark.skipif(
+    sys.platform in {"darwin", "win32"},
+    reason="Starts the mock Gateway, which CI runs only on Linux",
+)
+async def test_openclaw_dashboard_serves_control_ui_with_a_token_file(
+    mock_openclaw: Path, tmp_path: Path, dashboard_port: int
+):
+    capture = tmp_path / "config.json"
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(capture)
+    token_path = _dashboard_token(tmp_path)
+    runtime = adapter.OpenClawRuntime()
+
+    await _start(
+        runtime, tmp_path, _dashboard_config(mock_openclaw, {"port": dashboard_port})
+    )
+    try:
+        gateway_token = runtime._token
+        stored_token = token_path.read_text(encoding="utf-8")
+        token_mode = token_path.stat().st_mode & 0o777
+        directory_mode = token_path.parent.stat().st_mode & 0o777
+    finally:
+        await runtime.stop()
+
+    generated = json.loads(capture.read_text(encoding="utf-8"))
+    assert generated["gateway"]["port"] == dashboard_port
+    assert generated["gateway"]["controlUi"] == {
+        "enabled": True,
+        "allowedOrigins": [
+            f"http://127.0.0.1:{dashboard_port}",
+            f"http://localhost:{dashboard_port}",
+        ],
+    }
+    assert stored_token == gateway_token
+    assert token_mode == 0o600
+    assert directory_mode == 0o700
+    assert not token_path.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform in {"darwin", "win32"},
+    reason="Starts the mock Gateway, which CI runs only on Linux",
+)
+async def test_openclaw_dashboard_disabled_serves_no_control_ui(
+    mock_openclaw: Path, tmp_path: Path, dashboard_port: int
+):
+    capture = tmp_path / "config.json"
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(capture)
+    runtime = adapter.OpenClawRuntime()
+
+    await _start(
+        runtime,
+        tmp_path,
+        _dashboard_config(mock_openclaw, {"port": dashboard_port, "enabled": False}),
+    )
+    try:
+        gateway_port = runtime._port
+        token_exists = _dashboard_token(tmp_path).exists()
+    finally:
+        await runtime.stop()
+
+    generated = json.loads(capture.read_text(encoding="utf-8"))
+    assert generated["gateway"]["controlUi"] == {"enabled": False}
+    assert gateway_port != dashboard_port
+    assert not token_exists
+
+
+@pytest.mark.skipif(
+    sys.platform in {"darwin", "win32"},
+    reason="Starts the mock Gateway, which CI runs only on Linux",
+)
+async def test_openclaw_dashboard_removes_the_token_when_start_fails_after_writing_it(
+    mock_openclaw: Path,
+    tmp_path: Path,
+    dashboard_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    token_path = _dashboard_token(tmp_path)
+    token_written: list[bool] = []
+
+    # Start reads the HTTP read timeout only after it writes the token.
+    def fail_after_token_write(_settings):
+        token_written.append(token_path.exists())
+        raise RuntimeError("start failed after writing the token")
+
+    monkeypatch.setattr(adapter, "_read_timeout", fail_after_token_write)
+    runtime = adapter.OpenClawRuntime()
+
+    with pytest.raises(RuntimeError, match="after writing the token"):
+        await _start(
+            runtime,
+            tmp_path,
+            _dashboard_config(mock_openclaw, {"port": dashboard_port}),
+        )
+
+    assert token_written == [True]
+    assert not token_path.exists()
+    assert runtime._process is None
+
+
+@pytest.mark.skipif(
+    sys.platform in {"darwin", "win32"},
+    reason="Starts the mock Gateway, which CI runs only on Linux",
+)
+async def test_openclaw_dashboard_stop_retries_a_token_it_could_not_remove(
+    mock_openclaw: Path,
+    tmp_path: Path,
+    dashboard_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    token_path = _dashboard_token(tmp_path)
+    runtime = adapter.OpenClawRuntime()
+    await _start(
+        runtime, tmp_path, _dashboard_config(mock_openclaw, {"port": dashboard_port})
+    )
+    unlink = Path.unlink
+
+    def fail_token_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == token_path:
+            raise PermissionError("token is locked")
+        unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_token_unlink)
+        await runtime.stop()
+
+    assert runtime._process is None
+    assert token_path.exists()
+    assert "could not remove its dashboard token" in caplog.text
+
+    await runtime.stop()
+
+    assert not token_path.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Runs the mock openclaw script directly"
+)
+@pytest.mark.parametrize("offset", [0, 2])
+async def test_openclaw_dashboard_port_in_use_fails_start(
+    mock_openclaw: Path, tmp_path: Path, dashboard_port: int, offset: int
+):
+    runtime = adapter.OpenClawRuntime()
+
+    with socket.create_server(("127.0.0.1", dashboard_port + offset)):
+        with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+            await _start(
+                runtime,
+                tmp_path,
+                _dashboard_config(mock_openclaw, {"port": dashboard_port}),
+            )
+
+    assert caught.value.code == "openclaw_interface_port_unavailable"
+    assert caught.value.metadata == {
+        "field": "harness.settings.interfaces.dashboard.port",
+        "port": dashboard_port + offset,
+    }
+    assert runtime._process is None
+    assert not (tmp_path / "artifacts").exists()
+
+
+@pytest.mark.parametrize("operation", ["prepare", "attach", "connect"])
+async def test_openclaw_services_reject_interfaces(
+    mock_openclaw: Path, tmp_path: Path, operation: str
+):
+    runtime = adapter.OpenClawRuntime()
+
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        await _start(
+            runtime,
+            tmp_path,
+            _dashboard_config(mock_openclaw, {"port": 20_000}),
+            service={"operation": operation},
+        )
+
+    assert caught.value.code == "openclaw_interfaces_require_managed_runtime"
+    assert runtime._process is None
+
+
+@pytest.mark.skipif(
+    sys.platform in {"darwin", "win32"},
+    reason="Starts the mock Gateway, which CI runs only on Linux",
+)
+async def test_openclaw_stop_ends_the_gateway_where_group_signals_are_denied(
+    mock_openclaw: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    runtime = adapter.OpenClawRuntime()
+    await runtime.start(
+        {
+            "config": _config(mock_openclaw),
+            "runtime_context": _context(tmp_path).to_mapping(),
+            "base_dir": str(tmp_path),
+        }
+    )
+    gateway = runtime._process
+
+    # OpenShell's sandbox denies signals to a process group with EPERM.
+    def deny_group_signals(_pgid: int, _signum: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", deny_group_signals)
+    try:
+        await runtime.stop()
+
+        assert gateway.returncode is not None
+    finally:
+        if gateway.returncode is None:
+            gateway.kill()
+            await gateway.wait()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+async def test_openclaw_start_preserves_cancellation_when_gateway_cleanup_fails(
+    mock_openclaw: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    runtime = adapter.OpenClawRuntime()
+    config = _config(mock_openclaw)
+    config.harness.settings["shutdown_timeout_seconds"] = 0.01
+    cancellation = asyncio.CancelledError("startup cancelled")
+    monkeypatch.setattr(runtime, "_wait_started", AsyncMock(side_effect=cancellation))
+
+    def deny_cleanup(pid, signum, *, fallback_to_pid=True):
+        if signum == signal.SIGKILL:
+            raise PermissionError("kill denied")
+
+    try:
+        with monkeypatch.context() as cleanup_patch:
+            cleanup_patch.setattr(
+                adapter.common_utils, "signal_process_group", deny_cleanup
+            )
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await runtime.start(
+                    {
+                        "config": config,
+                        "runtime_context": _context(tmp_path).to_mapping(),
+                        "base_dir": str(tmp_path),
+                    }
+                )
+            assert caught.value is cancellation
+            assert runtime._process is not None
+            assert runtime._process.returncode is None
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+async def test_openclaw_stop_allows_gateway_to_release_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    runtime = adapter.OpenClawRuntime()
+    mock_process = MagicMock(spec=asyncio.subprocess.Process)
+    mock_process.pid = 1234
+    mock_process.returncode = None
+    ownership_released = False
+    wait_for = asyncio.wait_for
+
+    # Compress the observed seven-second native cleanup and the production
+    # grace period equally; this regression must not take seconds to run.
+    async def scaled_wait_for(awaitable, timeout):
+        return await wait_for(awaitable, timeout=timeout / 100)
+
+    async def finish_shutdown():
+        nonlocal ownership_released
+        if mock_process.returncode is not None:
+            return mock_process.returncode
+        await asyncio.sleep(0.07)
+        ownership_released = True
+        mock_process.returncode = 0
+        return 0
+
+    mock_process.wait = AsyncMock(side_effect=finish_shutdown)
+    runtime._process = mock_process
+    signals = []
+
+    def signal_group(pid, signum, *, fallback_to_pid=True):
+        signals.append((pid, signum, fallback_to_pid))
+
+    monkeypatch.setattr(adapter.asyncio, "wait_for", scaled_wait_for)
+    monkeypatch.setattr(adapter.common_utils, "signal_process_group", signal_group)
+
+    await runtime.stop()
+
+    assert ownership_released, "Gateway must release ownership before escalation"
+    assert mock_process.returncode == 0
+    assert (1234, signal.SIGKILL, True) not in signals
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+@pytest.mark.parametrize("kill_fails", [False, True])
+async def test_openclaw_stop_reports_a_surviving_gateway(
+    monkeypatch: pytest.MonkeyPatch, kill_fails: bool
+):
+    runtime = adapter.OpenClawRuntime()
+    runtime._shutdown_timeout = 0.01
+    mock_process = MagicMock(spec=asyncio.subprocess.Process)
+    mock_process.pid = 1234
+    mock_process.returncode = None
+    mock_process.wait = AsyncMock(side_effect=asyncio.Event().wait)
+    runtime._process = mock_process
+
+    def signal_group(pid, signum, *, fallback_to_pid=True):
+        if kill_fails and signum == signal.SIGKILL:
+            raise PermissionError("kill denied")
+
+    monkeypatch.setattr(adapter.common_utils, "signal_process_group", signal_group)
+
+    with pytest.raises(
+        adapter.lifecycle.LifecycleError, match="cleanup could not be confirmed"
+    ) as caught:
+        await runtime.stop()
+
+    assert caught.value.code == "cleanup_unconfirmed"
+    assert not caught.value.retryable
+    assert runtime._process is mock_process
+
+    mock_process.returncode = 0
+    await runtime.stop()
+    assert runtime._process is None
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="Requires POSIX signals and executable script"
+)
+async def test_openclaw_public_stop_waits_for_gateway_ownership_release(
+    mock_openclaw: Path, tmp_path: Path
+):
+    stopped = tmp_path / "ownership-released"
+    pid_path = tmp_path / "gateway.pid"
+    os.environ.update(
+        {
+            "FAKE_OPENCLAW_CAPTURE": str(tmp_path / "config.json"),
+            "FAKE_OPENCLAW_PID": str(pid_path),
+            "FAKE_OPENCLAW_STOPPED": str(stopped),
+            # Exceeds both the old five-second grace and ten-second host deadline.
+            "FAKE_OPENCLAW_SHUTDOWN_DELAY": "12",
+        }
+    )
+    config = FabricConfig.from_mapping(
+        {
+            "metadata": {"name": "openclaw-shutdown-test"},
+            "harness": {
+                "adapter_id": "nvidia.fabric.openclaw",
+                "resolution": "preinstalled",
+                "settings": {"openclaw_command": str(mock_openclaw)},
+            },
+            "models": {
+                "default": {
+                    "provider": "test",
+                    "model": "fabric-echo",
+                    "base_url": "https://models.example.test/v1",
+                }
+            },
+            "environment": {"provider": "local", "workspace": "."},
+        }
+    )
+    runtime = await Fabric().start_runtime(config, base_dir=tmp_path)
+    gateway_pid = int(pid_path.read_text())
+    try:
+        await runtime.stop()
+        assert stopped.read_text() == "stopped"
+        with pytest.raises(ProcessLookupError):
+            os.kill(gateway_pid, 0)
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(gateway_pid, signal.SIGKILL)
+        await runtime.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+async def test_openclaw_stop_kills_a_gateway_that_ignores_sigterm_where_group_signals_are_denied(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    runtime = adapter.OpenClawRuntime()
+    runtime._shutdown_timeout = 0.01
+    mock_process = MagicMock(spec=asyncio.subprocess.Process)
+    mock_process.pid = 1234
+    mock_process.returncode = None
+    wait_calls = 0
+
+    async def wait_for_process():
+        nonlocal wait_calls
+        wait_calls += 1
+        if wait_calls == 1:
+            await asyncio.Event().wait()
+        mock_process.returncode = -signal.SIGKILL
+        return mock_process.returncode
+
+    mock_process.wait = AsyncMock(side_effect=wait_for_process)
+    runtime._process = mock_process
+    signals: list[tuple[int, int]] = []
+
+    def deny_group_signals(_pgid: int, _signum: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(adapter.os, "killpg", deny_group_signals)
+    monkeypatch.setattr(
+        adapter.os, "kill", lambda pid, signum: signals.append((pid, signum))
+    )
+
+    await runtime.stop()
+
+    assert signals == [(1234, signal.SIGTERM), (1234, signal.SIGKILL)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+@pytest.mark.parametrize("group_signals_denied", [False, True])
+async def test_openclaw_stop_is_bounded_with_descendant_holding_gateway_pipes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    group_signals_denied: bool,
+):
+    marker = tmp_path / "descendant.ready"
+    descendant_code = """
+import signal
+import sys
+import time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[1]).touch()
+time.sleep(60)
+"""
+    gateway_code = """
+import signal
+import subprocess
+import sys
+import time
+
+if sys.argv[3] == "ignore-term":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])
+time.sleep(60)
+"""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        gateway_code,
+        descendant_code,
+        str(marker),
+        "ignore-term" if group_signals_denied else "exit-on-term",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    runtime = adapter.OpenClawRuntime()
+    runtime._process = process
+    runtime._shutdown_timeout = 0.1
+    original_killpg = os.killpg
+
+    def deny_group_signals(_pgid: int, _signum: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    try:
+        async with asyncio.timeout(5):
+            while not marker.exists():
+                await asyncio.sleep(0.01)
+
+        if group_signals_denied:
+            monkeypatch.setattr(os, "killpg", deny_group_signals)
+
+        await asyncio.wait_for(runtime.stop(), timeout=2)
+
+        assert process.returncode is not None
+        assert process.stdout is not None
+        assert process.stderr is not None
+        if not group_signals_denied:
+            # EOF proves the descendant closed the inherited pipes, whether
+            # Process.wait returns at leader exit or waits for pipe closure.
+            async with asyncio.timeout(1):
+                await asyncio.gather(process.stdout.read(), process.stderr.read())
+    finally:
+        with suppress(ProcessLookupError):
+            original_killpg(process.pid, signal.SIGKILL)
+        await process.wait()
+        if process.stdout is not None and process.stderr is not None:
+            await asyncio.gather(process.stdout.read(), process.stderr.read())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+@pytest.mark.parametrize("group_signals_denied", [False, True])
+async def test_openclaw_stop_does_not_kill_a_gateway_that_exited_during_cancellation(
+    monkeypatch: pytest.MonkeyPatch, group_signals_denied: bool
+):
+    runtime = adapter.OpenClawRuntime()
+    mock_process = MagicMock(spec=asyncio.subprocess.Process)
+    mock_process.pid = 1234
+    mock_process.returncode = None
+
+    async def exit_then_cancel():
+        mock_process.returncode = 0
+        raise asyncio.CancelledError
+
+    mock_process.wait = AsyncMock(side_effect=exit_then_cancel)
+    runtime._process = mock_process
+    group_signals: list[tuple[int, int]] = []
+    pid_signals: list[tuple[int, int]] = []
+
+    def signal_group(pid: int, signum: int) -> None:
+        group_signals.append((pid, signum))
+        if group_signals_denied:
+            raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(adapter.os, "killpg", signal_group)
+    monkeypatch.setattr(
+        adapter.os, "kill", lambda pid, signum: pid_signals.append((pid, signum))
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await runtime.stop()
+
+    assert group_signals == [(1234, signal.SIGTERM), (1234, signal.SIGKILL)]
+    # Once the Gateway is reaped, only the process group may be signaled.
+    assert pid_signals == ([(1234, signal.SIGTERM)] if group_signals_denied else [])
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Runs the mock openclaw script directly"
+)
+async def test_openclaw_startup_timeout_bounds_all_of_start(
+    mock_openclaw: Path,
+    tmp_path: Path,
+    dashboard_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Each command finishes within the timeout, but the two together don't.
+    monkeypatch.setenv("FAKE_OPENCLAW_COMMAND_DELAY", "0.6")
+    monkeypatch.setenv("FAKE_OPENCLAW_CAPTURE", str(tmp_path / "config.json"))
+    config = _dashboard_config(mock_openclaw, {"port": dashboard_port})
+    assert config.harness is not None
+    config.harness.settings["startup_timeout_seconds"] = 1
+    runtime = adapter.OpenClawRuntime()
+
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        await runtime.start(
+            {
+                "config": config,
+                "runtime_context": _context(tmp_path).to_mapping(),
+                "base_dir": str(tmp_path),
+            }
+        )
+
+    assert caught.value.code == "openclaw_command_timeout"
+    assert runtime._process is None
+    assert not (tmp_path / "artifacts").exists()
+
+
+async def test_openclaw_startup_deadline_bounds_a_pending_readiness_request():
+    async def never_respond(reader, _writer):
+        await reader.read()
+
+    server = await asyncio.start_server(never_respond, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    runtime = adapter.OpenClawRuntime()
+    mock_process = MagicMock(spec=asyncio.subprocess.Process)
+    mock_process.returncode = None
+    runtime._process = mock_process
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+            await runtime._wait_started(port, "token", 0.2)
+    finally:
+        server.close()
+
+    assert caught.value.code == "openclaw_gateway_start_timeout"
+    # Each readiness request otherwise waits up to 1 second for a response.
+    assert loop.time() - started < 0.8
 
 
 @pytest.mark.parametrize("phase", ["client", "process", "logs"])
@@ -1349,6 +2018,8 @@ async def test_openclaw_stop_completes_cleanup_before_propagating_cancellation(
         process_wait_calls += 1
         if phase == "process" and process_wait_calls == 1:
             await block_cleanup()
+        mock_process.returncode = 0
+        return 0
 
     mock_process.wait = AsyncMock(side_effect=wait_for_process)
     if os.name != "nt":
@@ -1570,6 +2241,35 @@ def test_openclaw_signal_handler_forwards_to_gateway_process_group(
         runtime._restore_signal_handlers()
 
     assert caught.value.code == 128 + signal.SIGTERM
+    assert forwarded == [(1234, signal.SIGTERM)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signal forwarding")
+def test_openclaw_signal_handler_forwards_to_gateway_where_group_signals_are_denied(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    runtime = adapter.OpenClawRuntime()
+    mock_process = MagicMock(spec=asyncio.subprocess.Process)
+    mock_process.pid = 1234
+    mock_process.returncode = None
+    runtime._process = mock_process
+    forwarded: list[tuple[int, int]] = []
+
+    def deny_group_signals(_pgid: int, _signum: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(adapter.os, "killpg", deny_group_signals)
+    monkeypatch.setattr(
+        adapter.os, "kill", lambda pid, signum: forwarded.append((pid, signum))
+    )
+
+    runtime._install_signal_handlers()
+    try:
+        with pytest.raises(SystemExit):
+            runtime._signal_handler(signal.SIGTERM, None)
+    finally:
+        runtime._restore_signal_handlers()
+
     assert forwarded == [(1234, signal.SIGTERM)]
 
 
@@ -1888,6 +2588,77 @@ def test_openclaw_config_rejects_invalid_streaming_usage_capability(
     assert caught.value.code == "openclaw_invalid_configuration"
 
 
+@pytest.mark.parametrize(
+    ("api", "accepted"),
+    [
+        pytest.param("anthropic-messages", True, id="anthropic-messages"),
+        pytest.param("openai-responses", True, id="openai-responses"),
+        pytest.param("anthropic", False, id="not-an-openclaw-api"),
+    ],
+)
+def test_openclaw_plan_accepts_only_openclaw_model_apis(
+    tmp_path: Path, api: str, accepted: bool
+):
+    config = FabricConfig.from_mapping(
+        {
+            "metadata": {"name": "openclaw-model-api"},
+            "harness": {
+                "adapter_id": "nvidia.fabric.openclaw",
+                "resolution": "preinstalled",
+            },
+            "models": {
+                "default": {
+                    "provider": "anthropic",
+                    "model": "claude-test",
+                    "base_url": "https://models.example.test/anthropic",
+                    "api_key_env": "ANTHROPIC_API_KEY",
+                    "api": api,
+                }
+            },
+            "environment": {"provider": "local", "workspace": "."},
+        }
+    )
+
+    if accepted:
+        Fabric().plan(config, base_dir=tmp_path)
+    else:
+        with pytest.raises(FabricConfigError):
+            Fabric().plan(config, base_dir=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("api", "native"),
+    [
+        pytest.param("anthropic-messages", "anthropic-messages", id="declared"),
+        pytest.param(None, "openai-completions", id="omitted"),
+    ],
+)
+def test_openclaw_custom_provider_uses_the_model_api(
+    tmp_path: Path, api: str | None, native: str
+):
+    config = _config(Path("openclaw"))
+    if api is not None:
+        config.models["default"].extensions["api"] = api
+    generated = adapter._openclaw_config(
+        config, _context(tmp_path), base_dir=tmp_path, port=20000, token_env="TOKEN"
+    )
+
+    assert generated["models"]["providers"]["test"]["api"] == native
+
+
+def test_openclaw_model_api_requires_custom_endpoint(tmp_path: Path):
+    config = _config(Path("openclaw"))
+    config.models["default"].base_url = None
+    config.models["default"].extensions["api"] = "anthropic-messages"
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        adapter._openclaw_config(
+            config, _context(tmp_path), base_dir=tmp_path, port=20000, token_env="TOKEN"
+        )
+
+    assert caught.value.code == "openclaw_invalid_configuration"
+    assert caught.value.metadata == {"field": "models.api"}
+
+
 def test_openclaw_streaming_usage_capability_requires_custom_endpoint(tmp_path: Path):
     config = _config(Path("openclaw"))
     config.models["default"].base_url = None
@@ -1966,3 +2737,1555 @@ async def test_openclaw_gateway_stream_keeps_usage_observational():
         "observed": {"input_tokens": 42, "output_tokens": 8, "total_tokens": 50},
         "gaps": ["scope_unverified"],
     }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="The native terminal requires POSIX")
+@pytest.mark.parametrize(
+    "selection, shared",
+    [
+        ({}, False),
+        ({"terminal": {"enabled": False}}, False),
+        ({"terminal": {}}, True),
+    ],
+)
+@pytest.mark.parametrize("agent_id", ["default", "Reviewer"])
+async def test_native_configuration_owns_prompt_once(
+    mock_openclaw, tmp_path, selection, shared, agent_id
+):
+    capture = tmp_path / "config.json"
+    request_capture = tmp_path / "request.json"
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(capture)
+    os.environ["FAKE_OPENCLAW_REQUEST"] = str(request_capture)
+    config = _config(mock_openclaw)
+    config.harness.settings["interfaces"] = selection
+    config.harness.settings["agent_id"] = agent_id
+    runtime = adapter.OpenClawRuntime()
+    await _start(runtime, tmp_path, config)
+    try:
+        result = await runtime.invoke(
+            AgentRunRequest(input="Check shared configuration."), _context(tmp_path)
+        )
+        assert result.status == "succeeded"
+        request = json.loads(request_capture.read_text())
+        assert [message["role"] for message in request["messages"]] == (
+            ["user"] if shared else ["system", "user"]
+        )
+        generated = json.loads(capture.read_text())
+        if shared:
+            entry = generated["plugins"]["entries"]["fabric-shared-config"]
+            assert entry["config"] == {
+                "agentId": agent_id,
+                "systemInstruction": "Be concise.",
+            }
+            directory = _dashboard_token(tmp_path).parent
+            assert (directory / "terminal.running").exists()
+            assert (directory / "gateway.json").exists()
+            assert (await runtime.check("ready"))["activity"] == "unknown"
+        else:
+            assert "plugins" not in generated
+            assert not _dashboard_token(tmp_path).parent.exists()
+        for level in ("live", "active", "ready"):
+            report = await runtime.check(level)
+            assert report["outcome"] == "passed", report
+    finally:
+        await runtime.stop()
+    assert not (_dashboard_token(tmp_path).parent / "terminal.running").exists()
+
+
+@pytest.mark.parametrize(
+    "agent_id", ["my agent", "-agent", "_agent", "a" * 65, "é", " reviewer "]
+)
+async def test_openclaw_rejects_noncanonical_agent_ids(
+    mock_openclaw, tmp_path, agent_id
+):
+    config = _config(mock_openclaw)
+    config.harness.settings["agent_id"] = agent_id
+    runtime = adapter.OpenClawRuntime()
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        await _start(runtime, tmp_path, config)
+    assert caught.value.code == "openclaw_invalid_configuration"
+    assert caught.value.metadata == {"field": "harness.settings.agent_id"}
+    assert runtime._process is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="The native terminal requires POSIX")
+@pytest.mark.parametrize("mode", ["missing", "inactive", "wrong-agent"])
+async def test_shared_instruction_probe_fails_before_publishing_interfaces(
+    mock_openclaw, tmp_path, mode
+):
+    os.environ["FAKE_OPENCLAW_SHARED_CONFIG"] = mode
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    config = _config(mock_openclaw)
+    config.harness.settings["interfaces"] = {"terminal": {}}
+    runtime = adapter.OpenClawRuntime()
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        await _start(runtime, tmp_path, config)
+    assert caught.value.code == "openclaw_shared_configuration_unavailable"
+    assert runtime._process is None
+    assert not (_dashboard_token(tmp_path).parent / "gateway.json").exists()
+    assert not (_dashboard_token(tmp_path).parent / "terminal.running").exists()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("FABRIC_OPENCLAW_TEST_COMMAND"),
+    reason="Set FABRIC_OPENCLAW_TEST_COMMAND for actual plugin failure qualification",
+)
+@pytest.mark.parametrize(
+    "failure",
+    ["missing", "renamed", "conversation-denied", "prompt-denied", "wrong-agent"],
+)
+async def test_native_shared_hook_failures_reject_startup(
+    tmp_path, api_server, monkeypatch, failure
+):
+    plugin = tmp_path / "plugin"
+    shutil.copytree(Path(adapter.__file__).with_name("native_config"), plugin)
+    entrypoint = plugin / "index.mjs"
+    if failure == "missing":
+        entrypoint.write_text(
+            'throw new Error("plugin load failure for qualification");'
+        )
+    elif failure == "renamed":
+        entrypoint.write_text(
+            entrypoint.read_text().replace(
+                'api.on("before_prompt_build"', 'api.on("agent_end"'
+            )
+        )
+    original = adapter._openclaw_config
+
+    def generated_config(*args, **kwargs):
+        generated = original(*args, **kwargs)
+        generated["plugins"]["load"]["paths"] = [str(plugin)]
+        shared = generated["plugins"]["entries"]["fabric-shared-config"]
+        if failure == "conversation-denied":
+            shared["hooks"]["allowConversationAccess"] = False
+        elif failure == "prompt-denied":
+            shared["hooks"]["allowPromptInjection"] = False
+        elif failure == "wrong-agent":
+            shared["config"]["agentId"] = "other"
+        return generated
+
+    monkeypatch.setattr(adapter, "_openclaw_config", generated_config)
+    config = _config(Path(os.environ["FABRIC_OPENCLAW_TEST_COMMAND"]))
+    config.harness.settings["interfaces"] = {"terminal": {}}
+    config.models["default"].base_url = f"{api_server}/v1"
+    runtime = adapter.OpenClawRuntime()
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        await _start(runtime, tmp_path, config)
+    assert caught.value.code == "openclaw_shared_configuration_unavailable"
+    assert runtime._process is None
+    assert not (_dashboard_token(tmp_path).parent / "gateway.json").exists()
+    async with httpx.AsyncClient(trust_env=False) as client:
+        assert (await client.get(f"{api_server}/_requests")).json() == []
+
+
+@pytest.mark.parametrize("agent_id", ["Reviewer", "agent_1-A", "a" * 64])
+def test_openclaw_preserves_valid_agent_id_spelling(agent_id):
+    assert adapter._agent_id({"agent_id": agent_id}) == agent_id
+
+
+def _mcp_diagnostic(name: str, message: str) -> dict[str, object]:
+    return {
+        "id": f"mcp-server-diagnostic:{name}",
+        "severity": "warning",
+        "message": f'MCP server "{name}": {message}',
+        "servers": [name],
+    }
+
+
+def _mcp_status_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inventories: list[object]
+) -> tuple[adapter.OpenClawRuntime, AsyncMock]:
+    """Return a started-looking runtime whose Gateway returns ``inventories`` in turn."""
+
+    context = _context(tmp_path, runtime_id="Runtime-1")
+    runtime = adapter.OpenClawRuntime()
+    mock_process = MagicMock(spec=asyncio.subprocess.Process)
+    mock_process.returncode = None
+    runtime._client = MagicMock()
+    runtime._config = _config(tmp_path / "openclaw")
+    runtime._context = context
+    runtime._port = 12345
+    runtime._process = mock_process
+    runtime._command = tmp_path / "openclaw"
+    runtime._command_env = {"OPENCLAW_GATEWAY_TOKEN": "secret-token"}
+    runtime._agent_id = "Reviewer"
+    runtime._mcp_transports = {"local": "stdio", "remote": "streamable-http"}
+    monkeypatch.setattr(
+        adapter,
+        "_invoke_gateway",
+        AsyncMock(return_value=("OpenClaw response", adapter.contract.AgentUsage())),
+    )
+    status = AsyncMock(side_effect=[json.dumps(value) for value in inventories])
+    monkeypatch.setattr(adapter, "_command_output", status)
+    return runtime, status
+
+
+def test_openclaw_unavailable_mcp_servers_use_native_diagnostics_without_messages():
+    """OpenClaw unavailable MCP servers use native diagnostics without messages."""
+    inventory = {
+        "groups": [],
+        "notices": [
+            _mcp_diagnostic(
+                "remote", "fetch failed | ECONNREFUSED https://user:pw@example.test"
+            ),
+            _mcp_diagnostic(
+                "local",
+                'MCP server "local" timed out: did not complete initialize within 30s',
+            ),
+            _mcp_diagnostic("plugin-owned", "fetch failed"),
+            {"id": "mcp-not-yet-connected", "servers": ["local"], "message": "x"},
+            {"id": "unsupported-tool-schema:local__x", "message": "x"},
+            "not a notice",
+        ],
+    }
+
+    unavailable = adapter._unavailable_mcp_servers(
+        inventory, {"local": "stdio", "remote": "streamable-http"}
+    )
+
+    assert unavailable == [
+        {"name": "remote", "transport": "streamable-http", "reason": "failed"},
+        {"name": "local", "transport": "stdio", "reason": "timed_out"},
+    ]
+    assert "ECONNREFUSED" not in json.dumps(unavailable)
+    assert adapter._unavailable_mcp_servers({"ok": False}, {"local": "stdio"}) == []
+    assert adapter._unavailable_mcp_servers(None, {"local": "stdio"}) == []
+
+
+async def test_openclaw_results_report_current_unavailable_mcp_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+):
+    """OpenClaw results report current unavailable MCP servers."""
+    runtime, status = _mcp_status_runtime(
+        tmp_path,
+        monkeypatch,
+        [
+            {"notices": [_mcp_diagnostic("remote", "fetch failed")]},
+            {
+                "notices": [
+                    _mcp_diagnostic("remote", "fetch failed"),
+                    _mcp_diagnostic("local", "spawn ENOENT"),
+                ]
+            },
+            {"notices": []},
+        ],
+    )
+    context = runtime._context
+    assert context is not None
+
+    first = await runtime.invoke(AgentRunRequest(input="One."), context)
+    second = await runtime.invoke(AgentRunRequest(input="Two."), context)
+    recovered = await runtime.invoke(AgentRunRequest(input="Three."), context)
+
+    assert first.output == {
+        "response": "OpenClaw response",
+        "mcp": {
+            "unavailable_servers": [
+                {"name": "remote", "transport": "streamable-http", "reason": "failed"}
+            ]
+        },
+    }
+    assert second.output["mcp"] == {
+        "unavailable_servers": [
+            {"name": "local", "transport": "stdio", "reason": "failed"},
+            {"name": "remote", "transport": "streamable-http", "reason": "failed"},
+        ]
+    }
+    assert recovered.output == {"response": "OpenClaw response"}
+    warnings = capsys.readouterr().err.splitlines()
+    assert warnings == [
+        "NeMo Fabric OpenClaw: MCP server 'remote' (streamable-http) is unavailable: failed",
+        "NeMo Fabric OpenClaw: MCP server 'local' (stdio) is unavailable: failed",
+    ]
+    args = status.await_args_list[0].args
+    assert args[1:7] == (
+        "gateway",
+        "call",
+        "tools.effective",
+        "--json",
+        "--port",
+        "12345",
+    )
+    assert json.loads(args[8]) == {"sessionKey": "agent:reviewer:openai-user:runtime-1"}
+    assert "secret-token" not in json.dumps([str(arg) for arg in args])
+    assert status.await_args_list[0].kwargs["env"] == runtime._command_env
+
+
+async def test_openclaw_http_failures_report_unavailable_mcp_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """OpenClaw HTTP failures report unavailable MCP servers."""
+    runtime, _ = _mcp_status_runtime(
+        tmp_path,
+        monkeypatch,
+        [{"notices": [_mcp_diagnostic("local", "spawn ENOENT")]}],
+    )
+    request = adapter.httpx.Request(
+        "POST", "http://127.0.0.1:12345/v1/chat/completions"
+    )
+    monkeypatch.setattr(
+        adapter,
+        "_invoke_gateway",
+        AsyncMock(
+            side_effect=adapter.httpx.HTTPStatusError(
+                "bad", request=request, response=adapter.httpx.Response(502)
+            )
+        ),
+    )
+    assert runtime._context is not None
+
+    result = await runtime.invoke(AgentRunRequest(input="Hello."), runtime._context)
+
+    assert result.status == adapter.contract.AgentRunStatus.FAILED
+    assert result.output == {
+        "mcp": {
+            "unavailable_servers": [
+                {"name": "local", "transport": "stdio", "reason": "failed"}
+            ]
+        }
+    }
+
+
+async def test_openclaw_mcp_status_failure_keeps_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """OpenClaw MCP status failure keeps the result."""
+    runtime, status = _mcp_status_runtime(tmp_path, monkeypatch, [])
+    status.side_effect = adapter.lifecycle.LifecycleError(
+        "openclaw_command_failed", "OpenClaw command failed"
+    )
+    assert runtime._context is not None
+
+    first = await runtime.invoke(AgentRunRequest(input="One."), runtime._context)
+    status.side_effect = None
+    status.return_value = "not json"
+    second = await runtime.invoke(AgentRunRequest(input="Two."), runtime._context)
+
+    assert first.output == second.output == {"response": "OpenClaw response"}
+    assert caplog.text.count("could not report MCP server availability") == 1
+
+
+async def test_openclaw_skips_mcp_status_without_configured_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """OpenClaw skips MCP status without configured servers."""
+    runtime, status = _mcp_status_runtime(tmp_path, monkeypatch, [])
+    runtime._mcp_transports = {}
+    assert runtime._context is not None
+
+    result = await runtime.invoke(AgentRunRequest(input="Hello."), runtime._context)
+
+    assert result.output == {"response": "OpenClaw response"}
+    status.assert_not_awaited()
+
+
+async def test_openclaw_mcp_status_cancellation_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """OpenClaw MCP status cancellation propagates."""
+    runtime, status = _mcp_status_runtime(tmp_path, monkeypatch, [])
+    started = asyncio.Event()
+
+    async def wait_forever(*_args, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    status.side_effect = wait_forever
+    assert runtime._context is not None
+    task = asyncio.create_task(
+        runtime.invoke(AgentRunRequest(input="Hello."), runtime._context)
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX-only")
+async def test_status_command_timeout_stops_children_holding_the_pipes(tmp_path):
+    """A stalled status command whose child keeps the pipes open stops promptly."""
+    child_pid_file = tmp_path / "child.pid"
+    script = tmp_path / "stall.py"
+    script.write_text(
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid))\n"
+        "time.sleep(60)\n"
+    )
+    command = tmp_path / "openclaw"
+    command.write_text(f"#!/bin/sh\nexec {sys.executable} {script}\n")
+    command.chmod(0o755)
+
+    started = time.monotonic()
+    with pytest.raises(adapter.lifecycle.LifecycleError) as error:
+        await adapter._command_output(
+            command,
+            "gateway",
+            "call",
+            env=dict(os.environ),
+            timeout=1,
+            process_group=True,
+        )
+
+    assert error.value.code == "openclaw_command_timeout"
+    assert time.monotonic() - started < 1 + adapter.COMMAND_REAP_SECONDS + 2
+    child_pid = int(child_pid_file.read_text())
+    stat = Path(f"/proc/{child_pid}/stat")
+    for _ in range(50):
+        try:
+            os.kill(child_pid, 0)
+            # On Linux the state follows the parenthesized command name; a
+            # zombie ("Z") has exited. Without /proc, os.kill is the check.
+            if stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                break
+        except ProcessLookupError:
+            break
+        except (FileNotFoundError, IndexError):
+            if sys.platform.startswith("linux"):
+                break  # the process exited while being checked
+        time.sleep(0.05)
+    else:
+        os.kill(child_pid, signal.SIGKILL)
+        pytest.fail("the status command's child kept running")
+
+
+def _native_controls() -> dict[str, object]:
+    return {
+        "agents": {
+            "defaults": {
+                "heartbeat": {"every": "0m"},
+                "compaction": {"memoryFlush": {"enabled": False}},
+            }
+        },
+        "tools": {
+            "exec": {"notifyOnExit": False},
+            "toolSearch": False,
+            "codeMode": False,
+        },
+        "plugins": {
+            "bundled": {
+                "entries": {"memory-core": {"config": {"dreaming": {"enabled": False}}}}
+            }
+        },
+    }
+
+
+GENERATED_AGENT_DEFAULTS = {
+    "workspace",
+    "skipBootstrap",
+    "model",
+    "models",
+    "contextInjection",
+}
+
+
+def _generated(config: AgentConfig, tmp_path: Path, **options: object):
+    return adapter._openclaw_config(
+        config,
+        _context(tmp_path),
+        base_dir=tmp_path,
+        port=20_000,
+        token_env="OPENCLAW_GATEWAY_TOKEN",
+        **options,
+    )
+
+
+def _assert_native_controls_merged(generated: dict[str, object]):
+    defaults = generated["agents"]["defaults"]
+    assert set(defaults) == GENERATED_AGENT_DEFAULTS | {"heartbeat", "compaction"}
+    assert defaults["heartbeat"] == {"every": "0m"}
+    assert defaults["compaction"] == {"memoryFlush": {"enabled": False}}
+    assert defaults["model"] == {"primary": "test/fabric-echo"}
+    assert defaults["contextInjection"] == "never"
+    assert generated["tools"] == {
+        "allow": ["browser", "web_search"],
+        "deny": ["exec"],
+        "exec": {"notifyOnExit": False},
+        "toolSearch": False,
+        "codeMode": False,
+    }
+    assert generated["plugins"]["entries"]["memory-core"] == {
+        "config": {"dreaming": {"enabled": False}}
+    }
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({}, id="absent"),
+        pytest.param({"agents": {}, "tools": {}, "plugins": {}}, id="empty-sections"),
+        pytest.param(
+            {
+                "agents": {"defaults": {"heartbeat": {}, "compaction": {}}},
+                "tools": {"exec": {}},
+                "plugins": {"bundled": {"entries": {"memory-core": {"config": {}}}}},
+            },
+            id="empty-leaves",
+        ),
+    ],
+)
+def test_openclaw_omitted_native_controls_keep_generated_config(
+    mock_openclaw: Path, tmp_path: Path, settings: dict[str, object]
+):
+    baseline = _generated(_config(mock_openclaw), tmp_path)
+    config = _config(mock_openclaw)
+    config.harness.settings.update(settings)
+
+    generated = _generated(config, tmp_path)
+
+    assert generated == baseline
+    assert set(generated["agents"]["defaults"]) == GENERATED_AGENT_DEFAULTS
+    assert generated["tools"] == {"allow": ["browser", "web_search"], "deny": ["exec"]}
+    assert "plugins" not in generated
+
+
+@pytest.mark.parametrize(
+    ("settings", "path", "value"),
+    [
+        pytest.param(
+            {"agents": {"defaults": {"heartbeat": {"every": "1h30m"}}}},
+            ("agents", "defaults", "heartbeat", "every"),
+            "1h30m",
+            id="heartbeat",
+        ),
+        pytest.param(
+            {
+                "agents": {
+                    "defaults": {"compaction": {"memoryFlush": {"enabled": True}}}
+                }
+            },
+            ("agents", "defaults", "compaction", "memoryFlush", "enabled"),
+            True,
+            id="memory-flush",
+        ),
+        pytest.param(
+            {"tools": {"exec": {"notifyOnExit": True}}},
+            ("tools", "exec", "notifyOnExit"),
+            True,
+            id="notify-on-exit",
+        ),
+        pytest.param(
+            {"tools": {"toolSearch": True}},
+            ("tools", "toolSearch"),
+            True,
+            id="tool-search",
+        ),
+        pytest.param(
+            {"tools": {"codeMode": True}},
+            ("tools", "codeMode"),
+            True,
+            id="code-mode",
+        ),
+        pytest.param(
+            {
+                "plugins": {
+                    "bundled": {
+                        "entries": {
+                            "memory-core": {"config": {"dreaming": {"enabled": True}}}
+                        }
+                    }
+                }
+            },
+            ("plugins", "entries", "memory-core", "config", "dreaming", "enabled"),
+            True,
+            id="dreaming",
+        ),
+    ],
+)
+def test_openclaw_writes_only_authored_native_controls(
+    mock_openclaw: Path,
+    tmp_path: Path,
+    settings: dict[str, object],
+    path: tuple[str, ...],
+    value: object,
+):
+    # The generated configuration plus exactly the authored leaf.
+    expected = _generated(_config(mock_openclaw), tmp_path)
+    parent = expected
+    for key in path[:-1]:
+        parent = parent.setdefault(key, {})
+    parent[path[-1]] = value
+    config = _config(mock_openclaw)
+    config.harness.settings.update(settings)
+
+    assert _generated(config, tmp_path) == expected
+
+
+@pytest.mark.parametrize("service_mode", [False, True])
+@pytest.mark.parametrize("shared_plugin", [False, True])
+def test_openclaw_native_controls_merge_with_generated_config(
+    mock_openclaw: Path, tmp_path: Path, service_mode: bool, shared_plugin: bool
+):
+    config = _config(mock_openclaw)
+    config.harness.settings.update(_native_controls())
+    if shared_plugin:
+        config.harness.settings["interfaces"] = {"terminal": {}}
+
+    generated = _generated(config, tmp_path, service_mode=service_mode)
+
+    _assert_native_controls_merged(generated)
+    if shared_plugin:
+        assert set(generated["plugins"]["entries"]) == {
+            "fabric-shared-config",
+            "memory-core",
+        }
+        assert generated["plugins"]["load"]["paths"]
+    else:
+        assert generated["plugins"] == {
+            "entries": {"memory-core": {"config": {"dreaming": {"enabled": False}}}}
+        }
+
+
+@pytest.mark.parametrize(
+    ("settings", "field"),
+    [
+        pytest.param(
+            {"tools": {"allow": ["exec"]}}, "harness.settings.tools.allow", id="tools"
+        ),
+        pytest.param(
+            {"agents": {"defaults": {"workspace": "/tmp"}}},
+            "harness.settings.agents.defaults.workspace",
+            id="agent-defaults",
+        ),
+    ],
+)
+def test_openclaw_native_controls_never_replace_generated_keys(
+    mock_openclaw: Path, tmp_path: Path, settings: dict[str, object], field: str
+):
+    # The descriptor rejects these keys; the writer also refuses to overwrite.
+    config = _config(mock_openclaw)
+    config.harness.settings.update(settings)
+
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        _generated(config, tmp_path)
+
+    assert caught.value.code == "openclaw_invalid_configuration"
+    assert caught.value.metadata == {"field": field}
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Runs the mock openclaw script directly"
+)
+@pytest.mark.parametrize(
+    "gateway",
+    [
+        "managed",
+        pytest.param(
+            "interfaces",
+            marks=pytest.mark.skipif(
+                os.name != "posix", reason="The native terminal requires POSIX"
+            ),
+        ),
+        "prepared",
+    ],
+)
+async def test_owned_gateways_receive_native_controls_before_startup(
+    mock_openclaw: Path, tmp_path: Path, dashboard_port: int, gateway: str
+):
+    capture = tmp_path / "config.json"
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(capture)
+    os.environ["FAKE_OPENCLAW_REQUEST"] = str(tmp_path / "request.json")
+    config = _config(mock_openclaw)
+    config.harness.settings.update(_native_controls())
+    payload: dict[str, object] = {}
+    if gateway == "interfaces":
+        config.harness.settings["interfaces"] = {
+            "dashboard": {"port": dashboard_port},
+            "terminal": {},
+        }
+    connection_path = tmp_path / "private" / "service-connection.json"
+    if gateway == "prepared":
+        payload["service"] = {
+            "operation": "prepare",
+            "connection_path": str(connection_path),
+        }
+    runtime = adapter.OpenClawRuntime()
+    await _start(runtime, tmp_path, config, **payload)
+    try:
+        # OpenClaw validates the generated file before the Gateway starts.
+        generated = json.loads(capture.read_text(encoding="utf-8"))
+        _assert_native_controls_merged(generated)
+        if gateway == "interfaces":
+            directory = _dashboard_token(tmp_path).parent
+            assert (directory / "terminal.running").exists()
+            assert json.loads((directory / "gateway.json").read_text())["http_url"] == (
+                f"http://127.0.0.1:{dashboard_port}"
+            )
+            assert generated["gateway"]["controlUi"]["enabled"] is True
+            assert "fabric-shared-config" in generated["plugins"]["entries"]
+        if gateway == "prepared":
+            session = adapter.OpenClawRuntime()
+            context = _context(tmp_path, "runtime-a")
+            await session.start(
+                {
+                    "config": config,
+                    "runtime_context": context.to_mapping(),
+                    "base_dir": str(tmp_path),
+                    "service": {
+                        "operation": "connect",
+                        "service_id": "service-1",
+                        "connection_path": str(connection_path),
+                    },
+                }
+            )
+            try:
+                result = await session.invoke(
+                    AgentRunRequest(input="Use the prepared Gateway."), context
+                )
+            finally:
+                await session.stop()
+            assert result.status == "succeeded"
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.parametrize("section", ["agents", "tools", "plugins"])
+async def test_openclaw_attach_rejects_native_controls(tmp_path: Path, section: str):
+    os.environ["OPENCLAW_GATEWAY_TOKEN"] = "caller-owned-token"
+    config = AgentConfig.from_mapping(
+        {
+            "harness": {"settings": {section: _native_controls()[section]}},
+            "models": {"default": {"provider": "test", "model": "fabric-echo"}},
+        }
+    )
+    runtime = adapter.OpenClawRuntime()
+
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        await _start(
+            runtime,
+            tmp_path,
+            config,
+            service={
+                "operation": "attach",
+                "connection_path": str(tmp_path / "service-connection.json"),
+                "reference": {
+                    "adapter_id": "nvidia.fabric.openclaw",
+                    "service_type": "openclaw_gateway",
+                    "connection": {
+                        "gateway_url": "http://127.0.0.1:9",
+                        "gateway_token_env": "OPENCLAW_GATEWAY_TOKEN",
+                    },
+                },
+            },
+        )
+
+    assert caught.value.code == "openclaw_attach_configuration_unverifiable"
+    assert caught.value.metadata == {"fields": [f"harness.settings.{section}"]}
+    assert not (tmp_path / "service-connection.json").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Mock Gateway is a POSIX executable")
+@pytest.mark.parametrize("agent_id", ["default", "Reviewer", "agent_1-A"])
+async def test_openclaw_retains_native_state_and_explicitly_resumes_the_selected_session(
+    tmp_path: Path, mock_openclaw: Path, agent_id
+):
+    from nemo_fabric_adapter_contract.models import SessionRef
+
+    home = tmp_path / "retained"
+    home.mkdir()
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    os.environ["FAKE_OPENCLAW_REQUEST"] = str(tmp_path / "request.json")
+    os.environ["FAKE_OPENCLAW_MEMORY_REPLY"] = "1"
+    config = _config(mock_openclaw)
+    config.harness.settings["agent_id"] = agent_id
+
+    async def start(runtime_id, reference=None):
+        context = _context(tmp_path, runtime_id)
+        context.state_dir = str(home)
+        context.session_ref = reference
+        runtime = adapter.OpenClawRuntime()
+        try:
+            output = await runtime.start(
+                {
+                    "config": config,
+                    "runtime_context": context.to_mapping(),
+                    "base_dir": str(tmp_path),
+                }
+            )
+        except BaseException:
+            await runtime.stop()
+            raise
+        return runtime, context, output
+
+    first, context, output = await start("first-runtime")
+    try:
+        assert isinstance(output, dict)
+        reference = SessionRef(
+            schema_version="fabric.session_ref/v1alpha1",
+            adapter_id="nvidia.fabric.openclaw",
+            session_id=output["session_id"],
+        )
+        await first.invoke(
+            AgentRunRequest(input="The private code is meadow-7483."), context
+        )
+        (home / "memory").mkdir()
+        (home / "memory/fact.txt").write_text("retained memory")
+        (home / "skills").mkdir()
+        (home / "skills/installed.md").write_text("retained skill")
+    finally:
+        await first.stop()
+
+    assert (home / "memory/fact.txt").read_text() == "retained memory"
+    assert (home / "skills/installed.md").read_text() == "retained skill"
+    fresh, context, fresh_output = await start("newer-runtime")
+    try:
+        assert fresh_output["session_id"] != reference.session_id
+        result = await fresh.invoke(
+            AgentRunRequest(input="A separate conversation."), context
+        )
+        assert "meadow-7483" not in result.output["response"]
+    finally:
+        await fresh.stop()
+
+    resumed, context, resumed_output = await start("replacement-runtime", reference)
+    try:
+        assert resumed_output["session_id"] == reference.session_id
+        result = await resumed.invoke(
+            AgentRunRequest(input="Recall the private code."), context
+        )
+        assert "meadow-7483" in result.output["response"]
+        sent = json.loads((tmp_path / "request.json").read_text())
+        assert "meadow-7483" not in json.dumps(sent)
+    finally:
+        await resumed.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Mock Gateway is a POSIX executable")
+async def test_openclaw_explicit_resume_rejects_a_missing_native_session(
+    tmp_path: Path, mock_openclaw: Path
+):
+    from nemo_fabric_adapter_contract.models import SessionRef
+
+    context = _context(tmp_path)
+    context.state_dir = str(tmp_path / "retained")
+    context.session_ref = SessionRef(
+        schema_version="fabric.session_ref/v1alpha1",
+        adapter_id="nvidia.fabric.openclaw",
+        session_id="2b734539-7fa7-49d3-b07b-b6f06f83c90d",
+    )
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    os.environ["FAKE_OPENCLAW_REQUEST"] = str(tmp_path / "request.json")
+    runtime = adapter.OpenClawRuntime()
+    try:
+        with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+            await runtime.start(
+                {
+                    "config": _config(mock_openclaw),
+                    "runtime_context": context.to_mapping(),
+                    "base_dir": str(tmp_path),
+                }
+            )
+        assert caught.value.code == "session_not_found"
+        assert not (tmp_path / "request.json").exists()
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Mock Gateway is a POSIX executable")
+async def test_openclaw_retained_service_resumes_after_connected_runtime_stops(
+    tmp_path: Path, mock_openclaw: Path
+):
+    from nemo_fabric_adapter_contract.models import SessionRef
+
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    os.environ["FAKE_OPENCLAW_REQUEST"] = str(tmp_path / "request.json")
+    os.environ["FAKE_OPENCLAW_MEMORY_REPLY"] = "1"
+    home = tmp_path / "retained"
+    config = _config(mock_openclaw)
+    context = _context(tmp_path, "service-host")
+    context.state_dir = str(home)
+    connection = tmp_path / "private/service.json"
+    owner = adapter.OpenClawRuntime()
+    await owner.start(
+        {
+            "config": config,
+            "runtime_context": context.to_mapping(),
+            "base_dir": str(tmp_path),
+            "service": {"operation": "prepare", "connection_path": str(connection)},
+        }
+    )
+    process = owner._process
+    try:
+        for number in range(2):
+            context = _context(tmp_path, f"connected-{number}")
+            context.state_dir = str(home)
+            if number:
+                context.session_ref = reference
+            runtime = adapter.OpenClawRuntime()
+            try:
+                output = await runtime.start(
+                    {
+                        "config": config,
+                        "runtime_context": context.to_mapping(),
+                        "base_dir": str(tmp_path),
+                        "service": {
+                            "operation": "connect",
+                            "connection_path": str(connection),
+                        },
+                    }
+                )
+                assert isinstance(output, dict)
+                if not number:
+                    reference = SessionRef(
+                        schema_version="fabric.session_ref/v1alpha1",
+                        adapter_id="nvidia.fabric.openclaw",
+                        session_id=output["session_id"],
+                    )
+                else:
+                    assert output["session_id"] == reference.session_id
+                result = await runtime.invoke(
+                    AgentRunRequest(
+                        input="Remember copper-9182."
+                        if not number
+                        else "Recall the saved code."
+                    ),
+                    context,
+                )
+                assert "copper-9182" in result.output["response"]
+            finally:
+                await runtime.stop()
+            assert process.returncode is None
+    finally:
+        await owner.stop()
+    assert home.is_dir()
+
+
+async def test_openclaw_retained_attach_fails_before_accessing_caller_owned_service(
+    tmp_path: Path,
+):
+    context = _context(tmp_path)
+    context.state_dir = str(tmp_path / "retained")
+    runtime = adapter.OpenClawRuntime()
+    config = AgentConfig.from_mapping(
+        {"models": {"default": {"provider": "test", "model": "echo"}}}
+    )
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        await runtime.start(
+            {
+                "config": config,
+                "runtime_context": context.to_mapping(),
+                "base_dir": str(tmp_path),
+                "service": {
+                    "operation": "attach",
+                    "connection_path": str(tmp_path / "caller.json"),
+                    "reference": {},
+                },
+            }
+        )
+    assert caught.value.code == "session_resume_unsupported"
+    assert not (tmp_path / "caller.json").exists()
+
+
+@pytest.mark.parametrize("platform", ["posix", "nt"])
+async def test_openclaw_failed_gateway_cleanup_retains_process_for_retry(
+    monkeypatch, platform
+):
+    mock_os = MagicMock(spec=os, wraps=os)
+    mock_os.name = platform
+    monkeypatch.setattr(adapter, "os", mock_os)
+    runtime = adapter.OpenClawRuntime()
+    process = MagicMock(spec=asyncio.subprocess.Process)
+    process.pid = 12345
+    process.returncode = None
+    process.wait = AsyncMock(return_value=0)
+    process.terminate.side_effect = PermissionError("denied")
+    runtime._process = process
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            adapter.common_utils,
+            "signal_process_group",
+            MagicMock(side_effect=PermissionError("denied")),
+        )
+        with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+            await runtime.stop()
+    assert caught.value.code == "cleanup_unconfirmed"
+    assert runtime._process is process
+    if platform == "nt":
+        process.terminate.assert_called_once_with()
+    else:
+        process.terminate.assert_not_called()
+    process.returncode = 0
+    await runtime.stop()
+    assert runtime._process is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses POSIX inherited writer locks")
+async def test_openclaw_gateway_holds_the_state_lock_after_controller_releases_it(
+    tmp_path: Path, mock_openclaw: Path
+):
+    import fcntl
+
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    os.environ["FAKE_OPENCLAW_REQUEST"] = str(tmp_path / "request.json")
+    lock = (tmp_path / "state.lock").open("w")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.environ["FABRIC_STATE_LOCK_FD"] = str(lock.fileno())
+    runtime = adapter.OpenClawRuntime()
+    context = _context(tmp_path)
+    context.state_dir = str(tmp_path / "retained")
+    try:
+        await runtime.start(
+            {
+                "config": _config(mock_openclaw),
+                "runtime_context": context.to_mapping(),
+                "base_dir": str(tmp_path),
+            }
+        )
+        lock.close()
+        with (tmp_path / "state.lock").open("w") as competing:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        await runtime.stop()
+        with (tmp_path / "state.lock").open("w") as replacement:
+            fcntl.flock(replacement, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        lock.close()
+        await runtime.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Mock Gateway is a POSIX executable")
+async def test_openclaw_uncertain_turn_warns_and_waits_for_explicit_acknowledgement(
+    tmp_path: Path, mock_openclaw: Path
+):
+    from nemo_fabric_adapter_contract.models import SessionRef
+
+    home = tmp_path / "retained"
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    os.environ["FAKE_OPENCLAW_REQUEST"] = str(tmp_path / "request.json")
+    context = _context(tmp_path, "first-runtime")
+    context.state_dir = str(home)
+    config = _config(mock_openclaw)
+    first = adapter.OpenClawRuntime()
+    output = await first.start(
+        {
+            "config": config,
+            "runtime_context": context.to_mapping(),
+            "base_dir": str(tmp_path),
+        }
+    )
+    try:
+        await first.invoke(AgentRunRequest(input="Create a ticket."), context)
+    finally:
+        await first.stop()
+    reference = SessionRef(
+        schema_version="fabric.session_ref/v1alpha1",
+        adapter_id="nvidia.fabric.openclaw",
+        session_id=output["session_id"],
+    )
+    path = home / "mock-native-sessions.json"
+    native = json.loads(path.read_text())
+    entry = next(iter(native.values()))
+    entry["messages"].pop()
+    entry["abortedLastRun"] = True
+    path.write_text(json.dumps(native))
+    marker = home / ".fabric-turns" / f"{reference.session_id}.json"
+    marker.write_text(
+        json.dumps(
+            {
+                "state": "running",
+                "message_count": 0,
+                "request_id": "interrupted-request",
+            }
+        )
+    )
+    previous_request = (tmp_path / "request.json").read_bytes()
+    context = _context(tmp_path, "replacement")
+    context.state_dir = str(home)
+    context.session_ref = reference
+    resumed = adapter.OpenClawRuntime()
+    try:
+        output = await resumed.start(
+            {
+                "config": config,
+                "runtime_context": context.to_mapping(),
+                "base_dir": str(tmp_path),
+            }
+        )
+        assert output["session_id"] == reference.session_id
+        assert output["recovery_warnings"][0]["code"] == "session_recovery_required"
+        assert (
+            output["recovery_warnings"][0]["metadata"]["request_id"]
+            == "interrupted-request"
+        )
+        blocked = await resumed.invoke(AgentRunRequest(input="Continue."), context)
+        assert blocked.error.code == "session_recovery_required"
+        assert (tmp_path / "request.json").read_bytes() == previous_request
+        result = await resumed.invoke(
+            AgentRunRequest(
+                input="The ticket exists. Continue using ticket 123.",
+                acknowledge_recovery=True,
+            ),
+            context,
+        )
+        assert result.status == "succeeded"
+    finally:
+        await resumed.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Mock Gateway is a POSIX executable")
+async def test_openclaw_retained_start_removes_stale_dashboard_token_when_disabled(
+    tmp_path: Path, mock_openclaw: Path
+):
+    home = tmp_path / "retained"
+    token = home / "interfaces/dashboard.token"
+    token.parent.mkdir(parents=True)
+    token.write_text("obsolete-test-token")
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    os.environ["FAKE_OPENCLAW_REQUEST"] = str(tmp_path / "request.json")
+    context = _context(tmp_path)
+    context.state_dir = str(home)
+    runtime = adapter.OpenClawRuntime()
+    try:
+        await runtime.start(
+            {
+                "config": _config(mock_openclaw),
+                "runtime_context": context.to_mapping(),
+                "base_dir": str(tmp_path),
+            }
+        )
+        assert not token.exists()
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Mock Gateway is a POSIX executable")
+async def test_openclaw_does_not_claim_the_old_identity_after_a_native_session_reset(
+    tmp_path: Path, mock_openclaw: Path
+):
+    home = tmp_path / "retained"
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    os.environ["FAKE_OPENCLAW_REQUEST"] = str(tmp_path / "request.json")
+    context = _context(tmp_path)
+    context.state_dir = str(home)
+    runtime = adapter.OpenClawRuntime()
+    try:
+        await runtime.start(
+            {
+                "config": _config(mock_openclaw),
+                "runtime_context": context.to_mapping(),
+                "base_dir": str(tmp_path),
+            }
+        )
+        native_path = home / "mock-native-sessions.json"
+        values = json.loads(native_path.read_text())
+        entry = next(iter(values.values()))
+        entry["sessionId"] = "4fbc1ff2-6b43-4618-b2b3-29d7b2a7ed38"
+        native_path.write_text(json.dumps(values))
+        # A second Gateway process sees the reset state after replacement.
+        runtime._session_call = AsyncMock(
+            side_effect=lambda method, _params: (
+                {"session": entry}
+                if method == "sessions.describe"
+                else {"messages": []}
+            )
+        )
+        runtime._native_session.call = runtime._session_call
+        with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+            await runtime.invoke(
+                AgentRunRequest(input="Use the original conversation."), context
+            )
+        assert caught.value.code == "session_identity_changed"
+        assert not (tmp_path / "request.json").exists()
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Mock Gateway is a POSIX executable")
+@pytest.mark.parametrize("keep_state", [True, False])
+async def test_openclaw_long_turn_keeps_the_native_session_usable(
+    tmp_path: Path,
+    mock_openclaw: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    keep_state: bool,
+):
+    # Scale websockets' 20 s keepalive down so a 1.5 s turn spans several pings.
+    class ShortKeepalive(adapter.gateway._DirectConnect):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, ping_interval=0.1, ping_timeout=0.3, **kwargs)
+
+    monkeypatch.setattr(adapter.gateway, "_DirectConnect", ShortKeepalive)
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    os.environ["FAKE_OPENCLAW_REQUEST"] = str(tmp_path / "request.json")
+    # More events than websockets buffers before it stops reading the socket.
+    os.environ["FAKE_OPENCLAW_TURN_EVENTS"] = "40"
+    os.environ["FAKE_OPENCLAW_TURN_SECONDS"] = "1.5"
+    context = _context(tmp_path)
+    if keep_state:
+        context.state_dir = str(tmp_path / "retained")
+    runtime = adapter.OpenClawRuntime()
+    try:
+        started = await runtime.start(
+            {
+                "config": _config(mock_openclaw),
+                "runtime_context": context.to_mapping(),
+                "base_dir": str(tmp_path),
+            }
+        )
+        for prompt in ("Take your time.", "Take your time again."):
+            result = await runtime.invoke(AgentRunRequest(input=prompt), context)
+            assert result.status == "succeeded", result.error
+            assert result.output["response"] == "OpenClaw response"
+            assert result.session_id == (started or {}).get("session_id")
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses POSIX descriptor inheritance")
+@pytest.mark.parametrize("descriptor", ["1", "-1", "invalid", "99999999"])
+async def test_openclaw_rejects_an_invalid_inherited_state_lock(
+    tmp_path: Path, mock_openclaw: Path, descriptor: str
+):
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    context = _context(tmp_path)
+    context.environment.env["FABRIC_STATE_LOCK_FD"] = descriptor
+    runtime = adapter.OpenClawRuntime()
+    try:
+        with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+            await runtime.start(
+                {
+                    "config": _config(mock_openclaw),
+                    "runtime_context": context.to_mapping(),
+                    "base_dir": str(tmp_path),
+                }
+            )
+        assert caught.value.code == "session_lock_invalid"
+        assert runtime._process is None
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Mock Gateway is a POSIX executable")
+async def test_openclaw_retained_dashboard_token_rotates_and_remains_private(
+    tmp_path: Path, mock_openclaw: Path, dashboard_port: int
+):
+    import stat
+
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    context = _context(tmp_path)
+    home = tmp_path / "retained"
+    context.state_dir = str(home)
+    token_path = home / "interfaces/dashboard.token"
+    config = _dashboard_config(mock_openclaw, {"port": dashboard_port})
+    tokens = []
+    for _ in range(2):
+        runtime = adapter.OpenClawRuntime()
+        try:
+            await runtime.start(
+                {
+                    "config": config,
+                    "runtime_context": context.to_mapping(),
+                    "base_dir": str(tmp_path),
+                }
+            )
+            tokens.append(token_path.read_text())
+            assert tokens[-1] == runtime._token
+            if os.name == "posix":
+                assert stat.S_IMODE(home.stat().st_mode) == 0o700
+                assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+                assert (
+                    stat.S_IMODE(runtime._native_session.marker.stat().st_mode) == 0o600
+                )
+        finally:
+            await runtime.stop()
+        assert not token_path.exists()
+    assert tokens[0] != tokens[1]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Mock Gateway is a POSIX executable")
+@pytest.mark.parametrize("failure", ["timeout", "http429", "http500", "unconfirmed"])
+async def test_retained_invocation_failure_preserves_identity_and_recovery_gate(
+    tmp_path: Path, mock_openclaw: Path, failure: str
+):
+    os.environ["FAKE_OPENCLAW_CAPTURE"] = str(tmp_path / "config.json")
+    os.environ["FAKE_OPENCLAW_REQUEST"] = str(tmp_path / "request.json")
+    context = _context(tmp_path)
+    context.state_dir = str(tmp_path / "retained")
+    runtime = adapter.OpenClawRuntime()
+    try:
+        started = await runtime.start(
+            {
+                "config": _config(mock_openclaw),
+                "runtime_context": context.to_mapping(),
+                "base_dir": str(tmp_path),
+            }
+        )
+        await runtime.invoke(
+            AgentRunRequest(input="An earlier completed turn."), context
+        )
+        (tmp_path / "request.json").unlink()
+        original = runtime._invoke_monitored_gateway
+        if failure == "timeout":
+            error = TimeoutError()
+        elif failure != "unconfirmed":
+            response = httpx.Response(
+                int(failure[4:]),
+                request=httpx.Request("POST", "http://127.0.0.1/v1/chat/completions"),
+            )
+            error = httpx.HTTPStatusError(
+                "Native invocation failed", request=response.request, response=response
+            )
+        runtime._invoke_monitored_gateway = (
+            AsyncMock(return_value=("A response without durable completion.", None))
+            if failure == "unconfirmed"
+            else AsyncMock(side_effect=error)
+        )
+        failed = await runtime.invoke(
+            AgentRunRequest(input="Create a ticket."), context
+        )
+        assert failed.session_id == started["session_id"]
+        assert failed.status == "failed"
+        if failure == "unconfirmed":
+            assert failed.error.code == "session_recovery_required"
+            assert failed.output["response"] == "A response without durable completion."
+        else:
+            assert failed.error.code == (
+                "timeout" if failure == "timeout" else "openclaw_http_error"
+            )
+        marker = runtime._native_session.marker.read_bytes()
+        blocked = await runtime.invoke(
+            AgentRunRequest(input="Retry the ticket."), context
+        )
+        assert blocked.error.code == "session_recovery_required"
+        assert blocked.session_id == started["session_id"]
+        assert runtime._native_session.marker.read_bytes() == marker
+        runtime._invoke_monitored_gateway.assert_awaited_once()
+        assert not (tmp_path / "request.json").exists()
+        runtime._invoke_monitored_gateway = original
+        continued = await runtime.invoke(
+            AgentRunRequest(
+                input="I inspected the ticket service. Continue.",
+                acknowledge_recovery=True,
+            ),
+            context,
+        )
+        assert continued.status == "succeeded"
+        assert continued.session_id == started["session_id"]
+    finally:
+        await runtime.stop()
+
+
+async def test_retained_mcp_status_targets_the_selected_conversation(
+    tmp_path, monkeypatch
+):
+    runtime, status = _mcp_status_runtime(tmp_path, monkeypatch, [{"groups": []}])
+    runtime._native_session = MagicMock(spec=adapter.sessions.NativeSession)
+    runtime._native_session.key = "agent:reviewer:openai-user:retained-conversation"
+    await runtime._mcp_output("Runtime-1", asyncio.get_running_loop().time() + 10)
+    arguments = status.await_args.args
+    params = json.loads(arguments[arguments.index("--params") + 1])
+    assert params["sessionKey"] == runtime._native_session.key
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Runs the mock CLI directly")
+async def test_openclaw_public_stop_waits_for_gateway_ownership_release(
+    mock_openclaw: Path, tmp_path: Path
+):
+    stopped_path = tmp_path / "stopped.txt"
+    pid_path = tmp_path / "gateway.pid"
+    environment = {
+        "FAKE_OPENCLAW_CAPTURE": str(tmp_path / "config.json"),
+        "FAKE_OPENCLAW_REQUEST": str(tmp_path / "request.json"),
+        "FAKE_OPENCLAW_PID": str(pid_path),
+        "FAKE_OPENCLAW_STOPPED": str(stopped_path),
+        # Cross both former deadlines (5 s adapter, 10 s native host). The
+        # child writes its release marker only after handling SIGTERM.
+        "FAKE_OPENCLAW_SHUTDOWN_DELAY": "12",
+    }
+    os.environ.update(environment)
+    os.environ["ADAPTER_PYTHON"] = sys.executable
+    config = FabricConfig.from_mapping(
+        {
+            "metadata": {"name": "openclaw-stop-test"},
+            "harness": {
+                "adapter_id": "nvidia.fabric.openclaw",
+                "resolution": "preinstalled",
+                "settings": {"openclaw_command": str(mock_openclaw)},
+            },
+            "models": {
+                "default": {
+                    "provider": "test",
+                    "model": "fabric-echo",
+                    "base_url": "https://models.example.test/v1",
+                }
+            },
+            "environment": {"env_names": list(environment)},
+        }
+    )
+    runtime = await Fabric().start_runtime(config, base_dir=tmp_path)
+    try:
+        result = await runtime.invoke(input="Complete a turn before shutdown.")
+        assert result.status == "succeeded"
+        gateway_pid = int(pid_path.read_text(encoding="utf-8"))
+    finally:
+        await runtime.stop()
+
+    assert runtime.status is RuntimeStatus.STOPPED
+    assert stopped_path.read_text(encoding="utf-8") == "stopped"
+    with pytest.raises(ProcessLookupError):
+        os.kill(gateway_pid, 0)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+async def test_openclaw_stop_allows_gateway_to_release_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    runtime = adapter.OpenClawRuntime()
+    mock_process = MagicMock(spec=asyncio.subprocess.Process)
+    mock_process.pid = 1234
+    mock_process.returncode = None
+    ownership_released = False
+    wait_for = asyncio.wait_for
+
+    # Compress the observed seven-second native cleanup and the production
+    # grace period equally; this regression must not take seconds to run.
+    async def scaled_wait_for(awaitable, timeout):
+        return await wait_for(awaitable, timeout=timeout / 100)
+
+    async def finish_shutdown():
+        nonlocal ownership_released
+        if mock_process.returncode is not None:
+            return mock_process.returncode
+        await asyncio.sleep(0.07)
+        ownership_released = True
+        mock_process.returncode = 0
+        return 0
+
+    mock_process.wait = AsyncMock(side_effect=finish_shutdown)
+    runtime._process = mock_process
+    signals = []
+
+    def signal_group(pid, signum, *, fallback_to_pid=True):
+        signals.append((pid, signum, fallback_to_pid))
+
+    monkeypatch.setattr(adapter.asyncio, "wait_for", scaled_wait_for)
+    monkeypatch.setattr(adapter.common_utils, "signal_process_group", signal_group)
+
+    await runtime.stop()
+
+    assert ownership_released, "Gateway must release ownership before escalation"
+    assert mock_process.returncode == 0
+    assert (1234, signal.SIGKILL, True) not in signals
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses POSIX subprocesses")
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("deny_group_signals", [False, True])
+async def test_command_cleanup_is_bounded_with_inherited_pipes(
+    tmp_path, monkeypatch, cancel, deny_group_signals
+):
+    pids = tmp_path / "owned.pids"
+    command = tmp_path / "openclaw-session"
+    command.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+        f"pathlib.Path({str(pids)!r}).write_text(f'{{os.getpid()}} {{child.pid}}')\n"
+        "time.sleep(60)\n"
+    )
+    command.chmod(0o755)
+    monkeypatch.setattr(adapter, "COMMAND_REAP_SECONDS", 0.05)
+    processes = []
+    create_subprocess = asyncio.create_subprocess_exec
+
+    async def record_subprocess(*args, **kwargs):
+        process = await create_subprocess(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", record_subprocess)
+    if deny_group_signals:
+        mock_os = MagicMock(spec=os, wraps=os)
+        mock_os.name = os.name
+        mock_os.killpg.side_effect = PermissionError("group signals denied")
+        monkeypatch.setattr(adapter, "os", mock_os)
+    task = asyncio.create_task(
+        adapter._command_output(
+            command, env=dict(os.environ), timeout=5, process_group=True
+        )
+    )
+    try:
+        until = asyncio.get_running_loop().time() + 5
+        while not pids.exists():
+            if task.done():
+                error = task.exception()
+                cause = getattr(error, "__cause__", None)
+                pytest.fail(
+                    f"owned test command exited before readiness: {getattr(cause, 'metadata', {})}"
+                )
+            assert asyncio.get_running_loop().time() < until
+            await asyncio.sleep(0.01)
+        if cancel:
+            task.cancel()
+        done, _pending = await asyncio.wait({task}, timeout=7)
+        assert task in done, "session command cleanup exceeded its deadline"
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+                await task
+            assert caught.value.code == "openclaw_command_timeout"
+    finally:
+        for process in processes:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+        if pids.exists():
+            # The escaped child deliberately retains the pipes until teardown.
+            child_pid = int(pids.read_text().split()[1])
+            with suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize("configured_agent", [None, "reviewer", "default", "other"])
+async def test_prepared_service_validates_explicit_agent_before_session_selection(
+    tmp_path, monkeypatch, retained, configured_agent
+):
+    config = _config(Path("unused-openclaw"))
+    if configured_agent is not None:
+        config.harness.settings["agent_id"] = configured_agent
+    context = _context(tmp_path)
+    if retained:
+        context.state_dir = str(tmp_path / "retained")
+    connection = tmp_path / "private/service.json"
+    adapter._write_service_connection(
+        connection,
+        gateway_url="http://127.0.0.1:18789",
+        token="TEST_ONLY_GATEWAY_TOKEN",
+        agent_id="reviewer",
+        state_dir=context.state_dir,
+    )
+    selected = MagicMock(spec=adapter.sessions.NativeSession)
+    selected.key = "agent:reviewer:openai-user:test"
+    selected.start_output.return_value = {"session_id": "selected-session"}
+    open_session = AsyncMock(return_value=selected)
+    monkeypatch.setattr(adapter.sessions, "open_session", open_session)
+    runtime = adapter.OpenClawRuntime()
+    runtime._probe_gateway = AsyncMock(return_value="2026.9.34")
+    payload = {
+        "config": config,
+        "runtime_context": context.to_mapping(),
+        "base_dir": str(tmp_path),
+        "service": {"operation": "connect", "connection_path": str(connection)},
+    }
+    try:
+        if configured_agent in {"default", "other"}:
+            with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+                await runtime.start(payload)
+            assert caught.value.code == "openclaw_invalid_service_reference"
+            open_session.assert_not_awaited()
+            runtime._probe_gateway.assert_not_awaited()
+        else:
+            await runtime.start(payload)
+            assert runtime._agent_id == "reviewer"
+            if retained:
+                assert open_session.await_args.args[1] == "reviewer"
+            else:
+                open_session.assert_not_awaited()
+    finally:
+        await runtime.stop()

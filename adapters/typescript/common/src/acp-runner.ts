@@ -67,7 +67,8 @@ export interface AcpSession {
   readonly sessionId: string;
   readonly initializeResponse: InitializeResponse;
   observeProcess(): { alive: boolean };
-  prompt(text: string, timeoutMs?: number): Promise<AcpPromptResult>;
+  // Pass null to disable the prompt deadline; omission uses the session default.
+  prompt(text: string, timeoutMs?: number | null): Promise<AcpPromptResult>;
   stop(): Promise<void>;
 }
 
@@ -141,7 +142,17 @@ async function terminateProcessTree(child: ChildProcessWithoutNullStreams, timeo
     try {
       process.kill(-pid, signal);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return;
+      // OpenShell's sandbox denies signals to a process group; signal the agent itself.
+      if (code !== "EPERM") throw error;
+      // Node reaps an exited agent, so its PID can belong to another process.
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        process.kill(pid, signal);
+      } catch (fallbackError) {
+        if ((fallbackError as NodeJS.ErrnoException).code !== "ESRCH") throw fallbackError;
+      }
     }
   };
   // Each agent has its own process group, including tool and MCP children.
@@ -248,7 +259,7 @@ class SpawnedAcpSession implements AcpSession {
         this.child.signalCode === null,
     };
   }
-  async prompt(text: string, timeoutMs = this.promptTimeoutMs): Promise<AcpPromptResult> {
+  async prompt(text: string, timeoutMs: number | null = this.promptTimeoutMs): Promise<AcpPromptResult> {
     if (this.stopped) {
       throw new AcpRunnerError("acp_session_stopped", "The ACP session is already stopped");
     }
@@ -262,6 +273,7 @@ class SpawnedAcpSession implements AcpSession {
       };
     };
     try {
+      if (timeoutMs === null) return await exchange();
       return await timeout(
         exchange(),
         timeoutMs,

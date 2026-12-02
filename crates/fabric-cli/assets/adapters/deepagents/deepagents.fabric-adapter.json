@@ -188,6 +188,27 @@
             },
             "default": [],
             "description": "Caller-defined declarative or asynchronous subagents; the built-in general-purpose subagent remains available by default."
+          },
+          "middleware": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$",
+                  "description": "Import path of an installed LangChain AgentMiddleware subclass, as package.module:Class."
+                },
+                "settings": {
+                  "type": "object",
+                  "description": "Keyword arguments passed to the middleware class constructor."
+                }
+              },
+              "required": ["ref"],
+              "additionalProperties": false
+            },
+            "default": [],
+            "description": "Custom LangChain middleware for the main agent, applied in list order before NeMo Fabric's tool policy and telemetry middleware."
           }
         },
         "required": [],
@@ -199,7 +220,89 @@
     "required": [],
     "additionalProperties": false
   },
+  "tool_definition_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "kind": {
+        "const": "python",
+        "description": "A tool implemented in an installed Python package."
+      },
+      "ref": {
+        "type": "string",
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$",
+        "description": "Import path of a LangChain BaseTool instance or BaseTool subclass, as package.module:attribute."
+      },
+      "settings": {
+        "type": "object",
+        "description": "Keyword arguments passed to a BaseTool subclass constructor; must be empty for a BaseTool instance."
+      }
+    },
+    "required": ["kind", "ref"],
+    "additionalProperties": false
+  },
   "requirements": {},
+  "config_schema": {
+    "type": "object",
+    "description": "The local_shell backend requires an explicit tools.enabled allowlist (including an empty list) or execute in tools.blocked.",
+    "if": {
+      "required": ["harness"],
+      "properties": {
+        "harness": {
+          "required": ["settings"],
+          "properties": {
+            "settings": {
+              "required": ["deepagents"],
+              "properties": {
+                "deepagents": {
+                  "required": ["backend"],
+                  "properties": {
+                    "backend": {
+                      "required": ["type"],
+                      "properties": {
+                        "type": {
+                          "const": "local_shell"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "then": {
+      "required": ["tools"],
+      "properties": {
+        "tools": {
+          "type": "object",
+          "anyOf": [
+            {
+              "required": ["enabled"],
+              "properties": {
+                "enabled": {
+                  "type": "array"
+                }
+              }
+            },
+            {
+              "required": ["blocked"],
+              "properties": {
+                "blocked": {
+                  "type": "array",
+                  "contains": {
+                    "const": "execute"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
   "config": {
     "accepts": [
       "models",
@@ -209,12 +312,48 @@
       "models.max_tokens",
       "instructions.system",
       "runtime.max_turns",
+      "tools.definitions",
       "tools.enabled",
       "tools.blocked",
       "mcp",
+      "mcp.auth.service_account",
       "skills"
     ],
     "system_instruction_modes": ["replace"]
+  },
+  "skills": {
+    "directory_loading": {
+      "supported_entries": [
+        "skill",
+        "folder"
+      ],
+      "skill_file": "SKILL.md",
+      "discovery": {
+        "traversal": "immediate_children",
+        "nested_skills": "stop_at_skill",
+        "depth_limit": {
+          "kind": "fixed",
+          "levels": 1
+        }
+      },
+      "parsing": {
+        "required_frontmatter_fields": [
+          "name",
+          "description"
+        ],
+        "name_fallback": "none",
+        "frontmatter_errors": "reject"
+      }
+    },
+    "duplicates": {
+      "supported_policies": [
+        "reject",
+        "first_wins",
+        "last_wins"
+      ],
+      "native": "Each entry is a Deep Agents skills source and the later source wins, so the copy from the later entry loads.",
+      "name_source": "frontmatter"
+    }
   },
   "telemetry": {
     "providers": {

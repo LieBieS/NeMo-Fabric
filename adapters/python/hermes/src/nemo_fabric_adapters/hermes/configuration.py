@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,9 @@ from nemo_fabric_adapter_contract.models import AgentModelConfig
 from nemo_fabric_adapter_contract.models import McpOAuth2Config
 from nemo_fabric_adapter_contract.models import McpServiceAccountConfig
 import nemo_fabric_adapters.common.utils as common_utils
+from nemo_fabric_adapters.hermes import plugins as hermes_plugins
+from nemo_fabric_adapters.hermes.interfaces import GATEWAY_DRAIN_TIMEOUT_SECONDS
+from nemo_fabric_adapters.hermes.skills import SkillPlan
 
 
 PROVIDER_DEFAULT_API_KEY_ENV = {
@@ -23,6 +27,30 @@ PROVIDER_DEFAULT_API_KEY_ENV = {
     "openai": "OPENAI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
 }
+DEFAULT_MAX_ITERATIONS = 90
+
+
+def agent_behavior_kwargs(
+    config: AgentConfig, enabled_toolsets: list[str] | None
+) -> dict[str, Any]:
+    """Map behavioral settings for embedded and native Hermes agent instances."""
+    model = _selected_model(config)
+    settings = _settings(config)
+    max_tokens = model.max_tokens
+    if max_tokens is None:
+        max_tokens = settings.get("max_tokens")
+    overrides = common_utils.without_none(
+        {"temperature": model.temperature, "top_p": model.top_p}
+    )
+    return {
+        "max_iterations": _max_turns(config) or DEFAULT_MAX_ITERATIONS,
+        "enabled_toolsets": enabled_toolsets,
+        "disabled_toolsets": disabled_toolsets(config) or None,
+        "save_trajectories": bool(settings.get("save_trajectories", False)),
+        "max_tokens": max_tokens,
+        "request_overrides": overrides or None,
+        "reasoning_config": settings.get("reasoning_config", {"effort": "none"}),
+    }
 
 
 def _validate_client_secret(
@@ -74,12 +102,72 @@ def disabled_toolsets(config: AgentConfig) -> list[str]:
     return config.tools.blocked if config.tools is not None else []
 
 
+def _interface_model(model_config: AgentModelConfig) -> dict[str, Any]:
+    """Return the model section Hermes's own processes read from config.yaml.
+
+    Fabric's embedded agent receives the endpoint and key as arguments; the
+    gateway and dashboard read them from config.yaml. There Hermes's ``openai``
+    provider ignores ``base_url``, and its ``anthropic`` provider uses it only
+    for endpoints Hermes recognizes as Anthropic's (paths ending in
+    ``/anthropic`` or ``/anthropic/v1``, and some hosts), sending requests to
+    ``https://api.anthropic.com`` otherwise. Hermes's ``custom`` provider uses
+    ``base_url`` as declared, and ``api_mode`` keeps an ``anthropic`` route on
+    the Messages API. The key stays in the environment.
+    """
+
+    provider = str(model_config.provider or "").lower()
+    if model_config.base_url and provider in {"openai", "custom", "anthropic"}:
+        model = {
+            "provider": "custom",
+            "default": model_config.model,
+            "base_url": model_config.base_url,
+            "api_key": f"${{{_api_key_env(model_config)}}}",
+        }
+        if provider == "anthropic":
+            model["api_mode"] = "anthropic_messages"
+        return model
+    return common_utils.without_none(
+        {
+            "provider": model_config.provider,
+            "default": model_config.model,
+            "base_url": model_config.base_url,
+        }
+    )
+
+
+def _native_auxiliary(
+    settings: dict[str, Any], *, relay_enabled: bool
+) -> dict[str, Any]:
+    """Return the authored auxiliary-task switches for native config.yaml.
+
+    An explicit title-generation value wins. When it is omitted, Relay-enabled
+    runtimes keep title generation off because Hermes makes an extra model call
+    for titles, which skews Relay telemetry.
+    """
+    authored = settings.get("auxiliary", {})
+    auxiliary: dict[str, Any] = {}
+    for task in ("title_generation", "background_review"):
+        if "enabled" in authored.get(task, {}):
+            auxiliary[task] = {"enabled": authored[task]["enabled"]}
+    if relay_enabled and "title_generation" not in auxiliary:
+        auxiliary["title_generation"] = {"enabled": False}
+    return auxiliary
+
+
 def build_hermes_config(
     agent_config: AgentConfig,
     *,
     workspace: str,
     relay_enabled: bool = False,
+    interfaces: Collection[str] = (),
+    skill_plan: SkillPlan | None = None,
 ) -> dict[str, Any]:
+    """Return Hermes's native ``config.yaml`` settings.
+
+    ``skills.paths`` passes through to ``skills.external_dirs`` unchecked.
+    ``skills.directories`` and ``skills.bundled`` need ``skill_plan``, which
+    :func:`nemo_fabric_adapters.hermes.skills.plan_skills` builds at start.
+    """
     settings = _settings(agent_config)
     model_config = _selected_model(agent_config)
     blocked_toolsets = disabled_toolsets(agent_config)
@@ -110,17 +198,36 @@ def build_hermes_config(
         ),
     }
 
-    if relay_enabled:
-        # Hermes makes an extra model call for titles, which skews Relay telemetry.
-        config["auxiliary"] = {"title_generation": {"enabled": False}}
+    if interfaces:
+        config["model"] = _interface_model(model_config)
+        if model_config.base_url and config["model"].get("provider") == "custom":
+            # Hermes ignores model.api_key for openrouter.ai and reads
+            # OPENROUTER_API_KEY instead. Bind this route's declared key first.
+            config["providers"] = {
+                "custom": {
+                    "base_url": model_config.base_url,
+                    "key_env": _api_key_env(model_config),
+                }
+            }
+            if api_mode := config["model"].get("api_mode"):
+                # Hermes resolves the route from this entry, which sets its
+                # own wire protocol; its migrations name the field transport.
+                config["providers"]["custom"]["transport"] = api_mode
+    if "api" in interfaces:
+        config["agent"]["cron_drain_timeout"] = GATEWAY_DRAIN_TIMEOUT_SECONDS
+        config["agent"]["restart_drain_timeout"] = 0
 
-    skill_dirs = (
-        [str(path) for path in agent_config.skills.paths]
-        if agent_config.skills is not None
-        else []
-    )
-    if skill_dirs:
-        config["skills"] = {"external_dirs": skill_dirs}
+    auxiliary = _native_auxiliary(settings, relay_enabled=relay_enabled)
+    if auxiliary:
+        config["auxiliary"] = auxiliary
+    tool_search = settings.get("tools", {}).get("tool_search", {})
+    if "enabled" in tool_search:
+        # Hermes reads booleans as aliases for on/off, so pass values through.
+        config["tools"] = {"tool_search": {"enabled": tool_search["enabled"]}}
+
+    skills = _native_skills(agent_config, skill_plan)
+    if skills:
+        config["skills"] = skills
 
     mcp_servers = agent_config.mcp.servers if agent_config.mcp is not None else {}
     if mcp_servers:
@@ -132,11 +239,41 @@ def build_hermes_config(
     if enabled_toolsets is not None:
         config["platform_toolsets"] = {"cli": enabled_toolsets}
 
-    plugins = common_utils.normalize_list(settings.get("plugins_enabled"))
+    plugins = hermes_plugins.native_section(settings)
     if plugins:
-        config["plugins"] = {"enabled": plugins}
+        config["plugins"] = plugins
 
     return config
+
+
+def _native_skills(
+    agent_config: AgentConfig, skill_plan: SkillPlan | None
+) -> dict[str, Any]:
+    """Return the ``skills`` section of ``config.yaml``."""
+
+    skills = agent_config.skills
+    if skills is None:
+        return {}
+    if skills.directories is None and skills.bundled is None:
+        # Legacy paths: passed through as configured, without checks.
+        skill_dirs = [str(path) for path in skills.paths]
+        return {"external_dirs": skill_dirs} if skill_dirs else {}
+    if skill_plan is None or not skill_plan.structured:
+        raise ValueError(
+            "skills.directories and skills.bundled need a skill plan from "
+            "nemo_fabric_adapters.hermes.skills.plan_skills"
+        )
+    section: dict[str, Any] = {}
+    if skill_plan.external_dirs is not None:
+        external = skill_plan.external_dirs
+    else:
+        external = [str(path) for path in skills.paths]
+    if external:
+        section["external_dirs"] = list(external)
+    # skills.bundled needs no setting here: left-out bundled skills never reach
+    # the home (see skills.stage_bundled), and skills.disabled would also hide
+    # an external or local skill of the same name.
+    return section
 
 
 def write_hermes_config(
@@ -145,12 +282,16 @@ def write_hermes_config(
     *,
     workspace: str,
     relay_enabled: bool = False,
+    interfaces: Collection[str] = (),
+    skill_plan: SkillPlan | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     hermes_home.mkdir(parents=True, exist_ok=True)
     config = build_hermes_config(
         agent_config,
         workspace=workspace,
         relay_enabled=relay_enabled,
+        interfaces=interfaces,
+        skill_plan=skill_plan,
     )
     config_path = hermes_home / "config.yaml"
     config_path.write_text(common_utils.dump_yaml(config), encoding="utf-8")
@@ -228,8 +369,18 @@ def summarize_hermes_config(config: dict[str, Any]) -> dict[str, Any]:
         "model": config.get("model", {}),
         "terminal": config.get("terminal", {}),
         "skill_dirs": (config.get("skills") or {}).get("external_dirs", []),
+        **(
+            {"skills_disabled": disabled}
+            if (disabled := (config.get("skills") or {}).get("disabled"))
+            else {}
+        ),
         "mcp_servers": sorted((config.get("mcp_servers") or {}).keys()),
         "plugins": (config.get("plugins") or {}).get("enabled", []),
+        **(
+            {"plugins_disabled": disabled}
+            if (disabled := (config.get("plugins") or {}).get("disabled"))
+            else {}
+        ),
         "platform_toolsets": config.get("platform_toolsets", {}),
         "disabled_toolsets": (config.get("agent") or {}).get("disabled_toolsets", []),
     }

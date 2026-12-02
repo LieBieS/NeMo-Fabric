@@ -48,6 +48,7 @@ from nemo_fabric_adapter_contract.models import RuntimeContext
 from nemo_fabric_adapters.common import instructions as common_instructions
 from nemo_fabric_adapters.common import health as health_transport
 from nemo_fabric_adapters.common import lifecycle
+from nemo_fabric_adapters.common import mcp_availability
 from nemo_fabric_adapters.common import relay_artifacts
 from nemo_fabric_adapters.common import relay_gateway
 from nemo_fabric_adapters.common.relay_http import (
@@ -334,6 +335,48 @@ def _mcp_servers(config: AgentConfig) -> dict[str, Any]:
     return result
 
 
+# Claude Code connection states that leave a configured server unusable.
+# ``pending`` servers are still connecting and ``disabled`` servers were turned
+# off on purpose, so neither is reported.
+# Upper bound on reading MCP status after a turn. The report is diagnostic, so a
+# CLI that does not answer must not hold back an otherwise completed result.
+MCP_STATUS_TIMEOUT_SECONDS = 5.0
+_UNAVAILABLE_MCP_STATUSES = {
+    "failed": mcp_availability.FAILED,
+    "needs-auth": mcp_availability.AUTHENTICATION_REQUIRED,
+}
+
+
+def unavailable_mcp_servers(
+    config: AgentConfig, response: Any
+) -> list[dict[str, str]] | None:
+    """Map a native ``get_mcp_status()`` response to the shared MCP report.
+
+    Only servers from the Fabric configuration are reported, with their
+    configured transport. Claude Code's error text is never copied, because it
+    can contain URLs or headers. A malformed response returns ``None``.
+    """
+
+    if not isinstance(response, dict) or not isinstance(
+        response.get("mcpServers"), list
+    ):
+        return None
+    configured = config.mcp.servers if config.mcp is not None else {}
+    unavailable = []
+    for server in response["mcpServers"]:
+        if not isinstance(server, dict):
+            return None
+        name = server.get("name")
+        reason = _UNAVAILABLE_MCP_STATUSES.get(server.get("status"))
+        if reason is not None and isinstance(name, str) and name in configured:
+            unavailable.append(
+                mcp_availability.unavailable_server(
+                    name, configured[name].transport, reason
+                )
+            )
+    return unavailable
+
+
 def _stage_mcp_config(
     config: AgentConfig, runtime_context: RuntimeContext, base_dir: str
 ) -> ClaudeMcpSettings | None:
@@ -607,6 +650,74 @@ def prepare_claude_relay(
 
 def discard_stderr(_: str) -> None:
     """Consume Claude Code stderr without exposing it through Fabric artifacts."""
+
+
+class _StartupDiagnostics:
+    """Project native stderr onto fixed safe reasons, never arbitrary text.
+
+    A denylist cannot reliably scrub credentials, prompts, or environment
+    dumps from unknown CLI output. Retain only recognized reason summaries.
+    Memory is bounded by the fixed reason catalog, independent of stream size.
+    """
+
+    _REASONS = (
+        (
+            re.compile(
+                r"--dangerously-skip-permissions cannot be used with root/sudo"
+                r" privileges",
+                re.IGNORECASE,
+            ),
+            "Claude Code rejects --dangerously-skip-permissions with root/sudo privileges.",
+        ),
+        (
+            re.compile(
+                r"invalid model|model[^\n]{0,160}(?:not found|does not exist|"
+                r"not available|not supported)|unsupported model",
+                re.IGNORECASE,
+            ),
+            "Claude rejected the configured model; verify the model ID and provider access.",
+        ),
+        (
+            re.compile(
+                r"(?:invalid|unsupported)[^\n]{0,80}(?:reasoning )?effort|"
+                r"(?:reasoning )?effort[^\n]{0,80}(?:invalid|not supported)",
+                re.IGNORECASE,
+            ),
+            "Claude rejected reasoning effort; verify reasoning_effort for the selected model.",
+        ),
+    )
+
+    def __init__(self) -> None:
+        self._active = True
+        self._received = False
+        self._reasons: set[int] = set()
+
+    def capture(self, line: str) -> None:
+        if not self._active or not line:
+            return
+        self._received = True
+        # The SDK supplies lines. Bound scanning work and temporary copies for
+        # oversized lines as well as retained state; never retain native text.
+        line = line[:8192]
+        for index, (pattern, _) in enumerate(self._REASONS):
+            if pattern.search(line):
+                self._reasons.add(index)
+
+    def metadata(self) -> dict[str, Any]:
+        if not self._received:
+            return {}
+        reasons = [self._REASONS[index][1] for index in sorted(self._reasons)]
+        return {
+            "startup_diagnostics": reasons
+            or [
+                "Claude emitted startup stderr; unrecognized text omitted to protect sensitive data."
+            ]
+        }
+
+    def close(self) -> None:
+        self._active = False
+        self._reasons.clear()
+        self._received = False
 
 
 def tool_policy_hooks(config: AgentConfig) -> dict[str, list[HookMatcher]] | None:
@@ -1081,6 +1192,7 @@ class ClaudeRuntime:
     """One connected Claude SDK client owned by a Fabric runtime."""
 
     def __init__(self) -> None:
+        """Create an unstarted runtime with no Claude Code client."""
         self._agent_config: AgentConfig | None = None
         self._fabric_runtime_id: str | None = None
         self._claude_session_id: str | None = None
@@ -1089,6 +1201,8 @@ class ClaudeRuntime:
         self._relay: ClaudeRelaySettings | None = None
         self._gateway_process: subprocess.Popen[Any] | None = None
         self._mcp_config_path: Path | None = None
+        # Names of MCP servers already warned about as unavailable.
+        self._mcp_warned: set[str] = set()
         self._unusable = False
         self._health_lock = asyncio.Lock()
         self._health_task: asyncio.Task | None = None
@@ -1149,23 +1263,11 @@ class ClaudeRuntime:
 
         try:
             async with self._health_lock:
-                # SDK 0.2.166 does not remove cancelled control requests. Keep
-                # at most one native request until its own bounded wait ends.
-                if self._health_task is not None:
-                    await asyncio.wait({self._health_task})
+                await self._settle_mcp_status_request()
                 snapshot = observed("passed", None)
                 if snapshot["outcome"] != "passed":
                     return snapshot
-                task = asyncio.create_task(client.get_mcp_status())
-                self._health_task = task
-
-                def completed(task: asyncio.Task) -> None:
-                    if self._health_task is task:
-                        self._health_task = None
-                    if not task.cancelled():
-                        task.exception()
-
-                task.add_done_callback(completed)
+                task = self._start_mcp_status_request(client)
                 await asyncio.wait({task})
                 response = task.result()
         except Exception:
@@ -1190,12 +1292,74 @@ class ClaudeRuntime:
             names.add(server["name"])
         return observed("passed", None)
 
+    async def _settle_mcp_status_request(self) -> None:
+        """Wait for the previous native status request; call under the lock."""
+
+        # SDK 0.2.166 does not remove cancelled control requests. Keep at most
+        # one native request until its own bounded wait ends.
+        if self._health_task is not None:
+            await asyncio.wait({self._health_task})
+
+    def _start_mcp_status_request(self, client: ClaudeSDKClient) -> asyncio.Task:
+        """Start one native status request; call under the lock after settling."""
+
+        task = asyncio.create_task(client.get_mcp_status())
+        self._health_task = task
+
+        def completed(task: asyncio.Task) -> None:
+            """Forget the finished status request and retrieve its outcome."""
+            if self._health_task is task:
+                self._health_task = None
+            if not task.cancelled():
+                task.exception()
+
+        task.add_done_callback(completed)
+        return task
+
+    async def _unavailable_mcp_servers(
+        self,
+        client: ClaudeSDKClient,
+        config: AgentConfig,
+        timeout: float,
+    ) -> list[dict[str, str]] | None:
+        """Read the current unavailable MCP servers from Claude Code itself.
+
+        Claude Code keeps its own MCP connection state for the life of the CLI
+        process, so each result reports the state after its turn. ``None``
+        means the state could not be observed and the report is omitted.
+        """
+
+        if config.mcp is None or not config.mcp.servers:
+            return []
+        try:
+            async with asyncio.timeout(timeout):
+                async with self._health_lock:
+                    await self._settle_mcp_status_request()
+                    task = self._start_mcp_status_request(client)
+                    await asyncio.wait({task})
+            response = task.result()
+        except Exception:
+            LOGGER.warning("Claude MCP server status could not be observed")
+            return None
+        unavailable = unavailable_mcp_servers(config, response)
+        if unavailable is None:
+            LOGGER.warning("Claude returned a malformed MCP server status")
+            return None
+        mcp_availability.warn(
+            "Claude",
+            [entry for entry in unavailable if entry["name"] not in self._mcp_warned],
+        )
+        self._mcp_warned.update(entry["name"] for entry in unavailable)
+        return unavailable
+
     async def start(self, payload: dict[str, Any]) -> None:
+        """Start the Claude Code client for the configured agent."""
         if self._client is not None:
             raise lifecycle.LifecycleError(
                 "claude_runtime_already_started",
                 "Claude runtime is already started",
             )
+        diagnostics = _StartupDiagnostics()
         try:
             agent_config = payload["config"]
             runtime_context = _runtime_context(payload)
@@ -1219,6 +1383,7 @@ class ClaudeRuntime:
             if isinstance(options.mcp_servers, Path):
                 self._mcp_config_path = options.mcp_servers
 
+            options.stderr = diagnostics.capture
             client = ClaudeSDKClient(options)
             await client.connect()
         except ClaudeAdapterError as error:
@@ -1226,14 +1391,19 @@ class ClaudeRuntime:
             raise _as_lifecycle_error(error) from error
         except ClaudeSDKError as error:
             self._cleanup_failed_start()
-            raise _sdk_lifecycle_error(error) from error
+            reported = _sdk_lifecycle_error(error)
+            reported.metadata.update(diagnostics.metadata())
+            raise reported from error
         except BaseException:
             self._cleanup_failed_start()
             raise
+        finally:
+            diagnostics.close()
 
         self._agent_config = agent_config
         self._fabric_runtime_id = fabric_runtime_id
         self._client = client
+        self._mcp_warned = set()
         # A new Claude Code process starts its running cost total at zero.
         self._cost_total = 0.0
 
@@ -1253,6 +1423,7 @@ class ClaudeRuntime:
         request: AgentRunRequest,
         runtime_context: RuntimeContext,
     ) -> AgentRunResult:
+        """Run one query and normalize its result, including MCP availability."""
         client = self._client
         agent_config = self._agent_config
         fabric_runtime_id = self._fabric_runtime_id
@@ -1322,6 +1493,17 @@ class ClaudeRuntime:
                         )
                     )
 
+        if not self._unusable:
+            unavailable = await self._unavailable_mcp_servers(
+                client,
+                agent_config,
+                min(
+                    MCP_STATUS_TIMEOUT_SECONDS,
+                    _remaining_timeout(invocation_deadline),
+                ),
+            )
+            if mcp := mcp_availability.output_block(unavailable or []):
+                output["mcp"] = mcp
         if self._relay is not None:
             output = _relay_output(output, self._relay)
         return _agent_run_result(output)

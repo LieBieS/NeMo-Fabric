@@ -11,6 +11,8 @@ no_uv := "false"
 ref_name := ""
 # Linux wheel artifacts target this minimum glibc version for compatibility.
 linux_glibc_version := "2.17"
+# Override only to validate another supported Hermes release, such as v0.22.5.
+hermes_commit := "b200f5bc60e31588ba2cb60e288029c4a54ba5fa"
 
 python_projects := ". sdk/python/nemo-fabric sdk/python/nemo-fabric-runtime sdk/python/nemo-fabric-collector sdk/python/nemo-fabric-adapter-catalog sdk/python/nemo-fabric-evidence adapter-contract/python adapters/python/common adapters/python/claude adapters/python/codex adapters/python/deepagents adapters/python/hermes adapters/python/mini-swe-agent adapters/python/nooa adapters/python/openclaw adapters/python/openhands adapters/python/remote-agent"
 
@@ -393,12 +395,12 @@ install-typescript-strands: install-typescript-contract
 # Install every maintained TypeScript package.
 install-typescript: install-typescript-contract install-typescript-adapters
 
-# Install Hermes Agent v0.22.5 with its Relay 0.10 integration.
+# Install Hermes Agent v0.22.7 with its Relay 0.11 integration.
 install-hermes-agent:
     #!/usr/bin/env bash
     set -euo pipefail
-    hermes_commit="bf0203a794a07aac3ff764972ab9087baa4e4f4e"
-    hermes_checkout="$REPO_ROOT/external/hermes-agent"
+    hermes_commit="{{ hermes_commit }}"
+    hermes_checkout="${HERMES_AGENT_CHECKOUT:-$REPO_ROOT/external/hermes-agent}"
     hermes_diff_pathspec=()
 
     if [[ -e "$hermes_checkout" && ! -d "$hermes_checkout/.git" ]]; then
@@ -419,8 +421,8 @@ install-hermes-agent:
     if [[ "$hermes_head" != "$hermes_commit" ]]; then
         if [[ -n "$hermes_head" ]] && { ! git -C "$hermes_checkout" diff --quiet "${hermes_diff_pathspec[@]}" || ! git -C "$hermes_checkout" diff --cached --quiet; }; then
             echo "ERROR: Hermes Agent checkout has tracked changes at an unpinned revision: $hermes_checkout" >&2
-            echo "If these are disposable changes from the old metadata-propagate.patch, run:" >&2
-            echo "  git -C \"$hermes_checkout\" restore --source=HEAD --staged --worktree -- ." >&2
+            echo "Preserve local changes and select a separate checkout:" >&2
+            echo '  HERMES_AGENT_CHECKOUT=/path/to/clean/hermes-agent just install-hermes-agent' >&2
             exit 1
         fi
         if ! git -C "$hermes_checkout" cat-file -e "$hermes_commit^{commit}" 2>/dev/null; then
@@ -430,8 +432,8 @@ install-hermes-agent:
     fi
     if ! git -C "$hermes_checkout" diff --cached --quiet || ! git -C "$hermes_checkout" diff --quiet "${hermes_diff_pathspec[@]}"; then
         echo "ERROR: Hermes Agent checkout has tracked changes: $hermes_checkout" >&2
-        echo "To discard only tracked changes that you do not need, run:" >&2
-        echo "  git -C \"$hermes_checkout\" restore --source=HEAD --staged --worktree -- ." >&2
+        echo "Preserve local changes and select a separate checkout:" >&2
+        echo '  HERMES_AGENT_CHECKOUT=/path/to/clean/hermes-agent just install-hermes-agent' >&2
         exit 1
     fi
     if [[ ! -x "$REPO_ROOT/.venv-hermes/bin/python" ]] ||
@@ -439,8 +441,13 @@ install-hermes-agent:
         uv venv --python 3.14 --clear "$REPO_ROOT/.venv-hermes"
     fi
     # Use the release lockfile, including upstream's security dependency overrides.
+    # From the messaging extra, install only aiohttp, which Hermes's API server needs.
+    # The anthropic extra serves models whose provider is anthropic.
     UV_PROJECT_ENVIRONMENT="$REPO_ROOT/.venv-hermes" uv sync \
-        --project "$hermes_checkout" --frozen --no-default-groups --extra mcp \
+        --project "$hermes_checkout" --frozen --no-default-groups --extra mcp --extra messaging --extra anthropic \
+        --no-install-package discord-py --no-install-package python-telegram-bot \
+        --no-install-package slack-bolt --no-install-package slack-sdk \
+        --no-install-package qrcode --no-install-package brotlicffi \
         --config-settings-package hermes-agent:editable_mode=compat
     uv pip install --python "$REPO_ROOT/.venv-hermes/bin/python" \
         --editable "$REPO_ROOT/sdk/python/nemo-fabric-evidence" \
@@ -453,7 +460,7 @@ install-hermes-agent:
         pytest pytest-asyncio pyyaml
 
 test-hermes: install-hermes-agent
-    .venv-hermes/bin/python -m pytest tests/adapters/test_hermes_adapter.py tests/adapters/test_hermes_config_builder.py tests/adapters/test_hermes_streaming.py tests/adapters/test_hermes_health.py tests/e2e/test_hermes_e2e.py tests/e2e/test_hermes_checks.py -q
+    .venv-hermes/bin/python -m pytest tests/adapters/test_hermes_adapter.py tests/adapters/test_hermes_config_builder.py tests/adapters/test_hermes_native_config.py tests/adapters/test_hermes_interfaces.py tests/adapters/test_hermes_terminal.py tests/adapters/test_hermes_streaming.py tests/adapters/test_hermes_health.py tests/e2e/test_hermes_e2e.py tests/e2e/test_hermes_checks.py tests/adapters/test_hermes_sessions.py tests/adapters/test_hermes_session_lock.py tests/adapters/test_hermes_plugins.py tests/e2e/test_hermes_resume.py -q
 
 # Build the TypeScript contract and adapter packages using their locked dependencies.
 build-typescript: install-typescript

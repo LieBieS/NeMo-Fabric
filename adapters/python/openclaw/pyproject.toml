@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nemo-fabric-adapters-openclaw"
-version = "0.7.0"
+version = "0.8.0"
 description = "OpenClaw adapter for NeMo Fabric"
 authors = [
   { name = "NVIDIA Corporation" },
@@ -25,9 +25,10 @@ license-files = ["LICENSE"]
 readme = "pypi.md"
 requires-python = ">=3.11"
 dependencies = [
-  "nemo-fabric-adapter-contract == 0.7.0",
-  "nemo-fabric-adapters-common == 0.7.0",
+  "nemo-fabric-adapter-contract == 0.8.0",
+  "nemo-fabric-adapters-common == 0.8.0",
   "httpx[http2]~=0.28",
+  "websockets~=15.0",
 ]
 
 [project.urls]
@@ -39,6 +40,9 @@ Documentation = "https://docs.nvidia.com/nemo/fabric"
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["nemo_fabric_adapters.openclaw*"]
+
+[tool.setuptools.package-data]
+"nemo_fabric_adapters.openclaw" = ["native_config/*.mjs", "native_config/*.json"]
 
 [tool.setuptools.data-files]
 "share/nemo-fabric/adapters/openclaw" = ["openclaw.fabric-adapter.json"]

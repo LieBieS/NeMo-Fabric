@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime
 from datetime import timezone
 from pathlib import Path
@@ -33,14 +34,23 @@ import httpx
 from nemo_fabric_adapter_contract import models as contract
 from nemo_fabric_adapters.common import instructions as common_instructions
 from nemo_fabric_adapters.common import lifecycle
+from nemo_fabric_adapters.common import local_interfaces
+from nemo_fabric_adapters.common import mcp_availability
 from nemo_fabric_adapters.common import openai_chat
+from nemo_fabric_adapters.common import plugins as common_plugins
 from nemo_fabric_adapters.common import utils as common_utils
 from nemo_fabric_adapters.openclaw import _windows_job
+from nemo_fabric_adapters.openclaw import gateway
+from nemo_fabric_adapters.openclaw import interfaces as native_interfaces
+from nemo_fabric_adapters.openclaw import plugins as openclaw_plugins
+from nemo_fabric_adapters.openclaw import sessions
+from nemo_fabric_adapters.openclaw import skills as openclaw_skills
 
 
-DEFAULT_STARTUP_TIMEOUT_SECONDS = 30.0
-# Fabric gives the adapter host 10 s to stop, including this wait.
-DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5.0
+DEFAULT_STARTUP_TIMEOUT_SECONDS = 60.0
+# OpenShell can delay native broker cleanup for seven seconds before lease release.
+# Leave time for adapter cleanup within NeMo Fabric's 30-second stop deadline.
+DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 15.0
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 10.0
 DEFAULT_READ_TIMEOUT_SECONDS = 600.0
 HEALTH_CHECK_INTERVAL_SECONDS = 2.0
@@ -54,6 +64,21 @@ SUPPORTED_OPENCLAW_VERSIONS = frozenset({"2026.9.34"})
 MAX_PORT_ATTEMPTS = 20
 MAX_DERIVED_PORT_OFFSET = 110
 MAX_TCP_PORT = 65_535
+# Upper bound for reading OpenClaw's MCP server status after an invocation.
+MCP_STATUS_TIMEOUT_SECONDS = 15.0
+# Upper bound on reaping a killed status command whose pipes stay open.
+COMMAND_REAP_SECONDS = 2.0
+# Upper bound for OpenClaw's own skill list at start.
+SKILL_STATUS_TIMEOUT_SECONDS = 30.0
+# How many `openclaw skills info` commands may run at once at start.
+SKILL_INFO_CONCURRENCY = 4
+# OpenClaw's tools.effective notice for an MCP server whose last connection or
+# tool listing failed in the session.
+MCP_SERVER_DIAGNOSTIC_PREFIX = "mcp-server-diagnostic:"
+# Harness settings written into the Gateway's native openclaw.json.
+NATIVE_SETTING_SECTIONS = ("agents", "tools", "plugins")
+# The adapter's own plugin, which shares the system instruction with native clients.
+SHARED_CONFIG_PLUGIN = openclaw_plugins.SHARED_CONFIG_PLUGIN
 
 
 logger = logging.getLogger(__name__)
@@ -103,6 +128,8 @@ def _validate_attach_config(config: contract.AgentConfig) -> None:
     model = _selected_model(config)
     if model.base_url is not None:
         unsupported.append("models.base_url")
+    if "api" in model.extensions:
+        unsupported.append("models.api")
     if model.api_key_env is not None:
         unsupported.append("models.api_key_env")
     if "supports_usage_in_streaming" in model.settings:
@@ -111,7 +138,11 @@ def _validate_attach_config(config: contract.AgentConfig) -> None:
         unsupported.append("tools")
     if config.mcp is not None and config.mcp.servers:
         unsupported.append("mcp")
-    if config.skills is not None and config.skills.paths:
+    if config.skills is not None and (
+        config.skills.paths
+        or config.skills.directories
+        or config.skills.bundled is not None
+    ):
         unsupported.append("skills")
     settings = config.harness.settings if config.harness else {}
     for name in (
@@ -120,6 +151,7 @@ def _validate_attach_config(config: contract.AgentConfig) -> None:
         "port_range",
         "startup_timeout_seconds",
         "shutdown_timeout_seconds",
+        *NATIVE_SETTING_SECTIONS,
     ):
         if name in settings:
             unsupported.append(f"harness.settings.{name}")
@@ -160,15 +192,56 @@ def _positive_setting(settings: dict[str, Any], name: str, default: float) -> fl
     return float(value)
 
 
+def _native_interfaces_enabled(settings: dict[str, Any]) -> bool:
+    """Return whether this runtime exposes a managed browser or terminal client."""
+    return any(
+        native_interfaces.enabled(settings, name) for name in ("dashboard", "terminal")
+    )
+
+
+def _dashboard_port(settings: dict[str, Any]) -> int | None:
+    """Return the Control UI's port when the settings enable it.
+
+    The descriptor's schema has already checked the settings.
+    """
+    dashboard = settings.get("interfaces", {}).get("dashboard")
+    if dashboard is None or not dashboard.get("enabled", True):
+        return None
+    return dashboard["port"]
+
+
+def _dashboard_token_path(context: contract.RuntimeContext, base_dir: Path) -> Path:
+    if context.state_dir:
+        path = Path(context.state_dir) / "interfaces" / "dashboard.token"
+        if path.parent.is_symlink():
+            raise lifecycle.LifecycleError(
+                "session_incompatible", "Native interface directory is invalid"
+            )
+        return path
+    root = context.artifacts.root
+    artifact_root = (base_dir / str(root)).resolve() if root else base_dir / "artifacts"
+    return (
+        artifact_root
+        / ".fabric"
+        / "openclaw"
+        / "runtimes"
+        / context.runtime_id
+        / "interfaces"
+        / "dashboard.token"
+    )
+
+
 def _agent_id(settings: dict[str, Any]) -> str:
     value = settings.get("agent_id", "default")
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", value
+    ):
         raise lifecycle.LifecycleError(
             "openclaw_invalid_configuration",
-            "OpenClaw agent_id must be a non-empty string",
+            "OpenClaw agent_id must contain 1–64 ASCII letters, digits, underscores, or hyphens and start with a letter or digit",
             metadata={"field": "harness.settings.agent_id"},
         )
-    return value.strip()
+    return value
 
 
 def _channel_config(
@@ -301,6 +374,76 @@ def _resolve_skill_paths(config: contract.AgentConfig, base_dir: Path) -> list[s
             )
         paths.append(str(directory))
     return paths
+
+
+def _skill_plan(
+    config: contract.AgentConfig,
+    context: contract.RuntimeContext,
+    *,
+    base_dir: Path,
+    command: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float = openclaw_skills.READER_TIMEOUT_SECONDS,
+) -> openclaw_skills.SkillPlan:
+    """Check ``skills.directories`` and ``skills.bundled`` in the task environment.
+
+    ``paths`` keeps its own checks in :func:`_resolve_skill_paths`. Front
+    matter is read with ``command``'s OpenClaw package within ``timeout``.
+    """
+
+    skills = config.skills
+    if skills is None or (skills.directories is None and skills.bundled is None):
+        return openclaw_skills.SkillPlan()
+    settings = config.harness.settings if config.harness else {}
+    if command is None and skills.bundled is not None:
+        command = _resolve_command(settings, base_dir)
+    command_env = os.environ if env is None else env
+    bundled_dir = (
+        openclaw_skills.bundled_skills_dir(command, command_env)
+        if command is not None
+        else None
+    )
+    agent_id = _agent_id(settings)
+    # The generated roster: the configured agent plus authored native settings.
+    roster: dict[str, Any] = {"agents": {"entries": {agent_id: {}}}}
+    if "agents" in settings:
+        _merge_native_settings(
+            roster, "agents", settings["agents"], field="harness.settings.agents"
+        )
+    return openclaw_skills.plan(
+        config,
+        base_dir=base_dir,
+        workspace=Path(context.environment.workspace or ".").resolve(),
+        bundled_dir=bundled_dir,
+        reader=openclaw_skills.candidate_reader(
+            command, env=command_env, timeout=timeout
+        ),
+        custodian=openclaw_skills.owns_custodian_skills(roster["agents"], agent_id),
+        nix_mode=command_env.get("OPENCLAW_NIX_MODE") == "1",
+        package=openclaw_skills.package_root(command) if command is not None else None,
+    )
+
+
+def _skills_section(
+    config: contract.AgentConfig,
+    base_dir: Path,
+    skill_plan: openclaw_skills.SkillPlan,
+) -> dict[str, Any]:
+    """Return the generated ``skills`` section.
+
+    Extension skills that ``skills.bundled`` leaves out are turned off by
+    name in ``entries``.
+    """
+
+    skills: dict[str, Any] = {}
+    skill_paths = _resolve_skill_paths(config, base_dir) + skill_plan.extra_dirs
+    if skill_paths:
+        skills["load"] = {"extraDirs": skill_paths}
+    if skill_plan.disabled_extensions:
+        skills["entries"] = {
+            name: {"enabled": False} for name in skill_plan.disabled_extensions
+        }
+    return skills
 
 
 def _resolve_command(settings: dict[str, Any], base_dir: Path) -> Path:
@@ -453,6 +596,241 @@ def _mcp_config(config: contract.AgentConfig) -> dict[str, Any]:
     return result
 
 
+def _session_key(agent_id: str, user: str) -> str:
+    """Return the session key OpenClaw derives for a Chat Completions ``user``."""
+
+    return f"agent:{agent_id}:openai-user:{user}".lower()
+
+
+def _unavailable_mcp_servers(
+    inventory: Any, transports: dict[str, str]
+) -> list[dict[str, str]]:
+    """Return configured servers that OpenClaw's tool inventory reports as failed."""
+
+    notices = inventory.get("notices") if isinstance(inventory, dict) else None
+    entries: dict[str, dict[str, str]] = {}
+    for notice in notices if isinstance(notices, list) else []:
+        notice_id = notice.get("id") if isinstance(notice, dict) else None
+        if not isinstance(notice_id, str) or not notice_id.startswith(
+            MCP_SERVER_DIAGNOSTIC_PREFIX
+        ):
+            continue
+        name = notice_id.removeprefix(MCP_SERVER_DIAGNOSTIC_PREFIX)
+        if name not in transports or name in entries:
+            continue
+        # The message is used only to classify the failure and is never reported.
+        message = notice.get("message")
+        timed_out = isinstance(message, str) and re.search(
+            r"\btimed out\b", message, re.IGNORECASE
+        )
+        entries[name] = mcp_availability.unavailable_server(
+            name,
+            transports[name],
+            mcp_availability.TIMED_OUT if timed_out else mcp_availability.FAILED,
+        )
+    return list(entries.values())
+
+
+def _merge_native_settings(
+    target: dict[str, Any], key: str, authored: Any, *, field: str
+) -> None:
+    """Write authored native leaves without replacing generated configuration.
+
+    The descriptor's closed schema keeps these sections apart from the keys the
+    adapter generates; a collision is refused rather than overwritten.
+    """
+    existing = target.get(key)
+    if not isinstance(authored, dict) or (
+        existing is not None and not isinstance(existing, dict)
+    ):
+        if key in target:
+            raise lifecycle.LifecycleError(
+                "openclaw_invalid_configuration",
+                "OpenClaw native setting conflicts with NeMo Fabric-generated configuration",
+                metadata={"field": field},
+            )
+        target[key] = authored
+        return
+    section = {} if existing is None else existing
+    for name, value in authored.items():
+        _merge_native_settings(section, name, value, field=f"{field}.{name}")
+    if section:
+        target[key] = section
+
+
+PLUGIN_SECTIONS = ("bundled", "external")
+PLUGINS_FIELD = "harness.settings.plugins"
+# The origin OpenClaw reports for a plugin from each section.
+PLUGIN_ORIGINS = {"bundled": "bundled", "external": "config"}
+
+
+def _plugin_entries(settings: dict[str, Any]) -> list[tuple[str, str, Any]]:
+    """Return ``(section, plugin id, entry)`` for every authored plugin entry."""
+    plugins = settings.get("plugins")
+    found: list[tuple[str, str, Any]] = []
+    for section in PLUGIN_SECTIONS:
+        block = plugins.get(section) if isinstance(plugins, dict) else None
+        entries = block.get("entries") if isinstance(block, dict) else None
+        for plugin_id, entry in (entries or {}).items():
+            found.append((section, plugin_id, entry))
+    return found
+
+
+def _plugin_field(section: str, plugin_id: str) -> str:
+    return f"{PLUGINS_FIELD}.{section}.entries.{plugin_id}"
+
+
+def _resolve_plugin_paths(paths: list[str], base_dir: Path) -> list[str]:
+    """Resolve ``external.paths`` against the base directory; each must exist."""
+    return [
+        str(
+            common_plugins.resolve_plugin_path(
+                path,
+                base_dir,
+                harness="openclaw",
+                label="OpenClaw",
+                field=f"{PLUGINS_FIELD}.external.paths[{index}]",
+            )
+        )
+        for index, path in enumerate(paths)
+    ]
+
+
+def _merge_plugin_settings(
+    result: dict[str, Any], authored: dict[str, Any], *, base_dir: Path
+) -> None:
+    """Write ``bundled`` and ``external`` plugins as OpenClaw's native section."""
+    entries: dict[str, Any] = {}
+    sections: dict[str, str] = {}
+    for section, plugin_id, entry in _plugin_entries({"plugins": authored}):
+        if plugin_id == SHARED_CONFIG_PLUGIN:
+            raise lifecycle.LifecycleError(
+                "openclaw_invalid_configuration",
+                f"OpenClaw plugin id {SHARED_CONFIG_PLUGIN} is reserved for NeMo Fabric",
+                metadata={"field": _plugin_field(section, plugin_id)},
+            )
+        if plugin_id in sections:
+            raise lifecycle.LifecycleError(
+                "openclaw_invalid_configuration",
+                f"OpenClaw plugin {plugin_id} is listed as both "
+                f"{sections[plugin_id]} and {section}",
+                metadata={"field": _plugin_field(section, plugin_id)},
+            )
+        sections[plugin_id] = section
+        entries[plugin_id] = copy.deepcopy(entry)
+    if entries:
+        _merge_native_settings(
+            result, "plugins", {"entries": entries}, field=PLUGINS_FIELD
+        )
+    external = authored.get("external")
+    paths = external.get("paths") if isinstance(external, dict) else None
+    if paths:
+        section = result.setdefault("plugins", {}).setdefault("load", {})
+        section["paths"] = list(
+            dict.fromkeys(
+                [*section.get("paths", []), *_resolve_plugin_paths(paths, base_dir)]
+            )
+        )
+
+
+def _requested_plugins(settings: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return ``(field, plugin id)`` for each plugin the settings turn on."""
+    return [
+        (_plugin_field(section, plugin_id), plugin_id)
+        for section, plugin_id, entry in _plugin_entries(settings)
+        if isinstance(entry, dict) and entry.get("enabled") is True
+    ]
+
+
+def _plugin_setting_field(settings: dict[str, Any], native_path: str) -> str:
+    """Map an OpenClaw ``plugins.…`` config path to the authored setting."""
+    parts = native_path.split(".")
+    if len(parts) >= 3 and parts[1] == "entries":
+        for section, plugin_id, _ in _plugin_entries(settings):
+            if plugin_id == parts[2]:
+                return ".".join([_plugin_field(section, plugin_id), *parts[3:]])
+    if len(parts) >= 2 and parts[1] == "load":
+        return f"{PLUGINS_FIELD}.external.paths"
+    return PLUGINS_FIELD
+
+
+async def _check_plugins(
+    port: int, token: str, requested: list[tuple[str, str]], *, timeout: float
+) -> None:
+    """Fail start unless the running Gateway loaded every requested plugin."""
+    if not requested:
+        return
+    client = gateway.SessionClient(f"http://127.0.0.1:{port}", token)
+    try:
+        listing = await client.call("plugins.list", {}, timeout=timeout)
+    except lifecycle.LifecycleError:
+        raise lifecycle.LifecycleError(
+            "openclaw_command_failed",
+            "OpenClaw Gateway did not report its plugins",
+            metadata={"method": "plugins.list"},
+        ) from None
+    finally:
+        await client.close()
+    plugins = {
+        plugin["id"]: plugin
+        for plugin in listing.get("plugins", [])
+        if isinstance(plugin, dict) and isinstance(plugin.get("id"), str)
+    }
+
+    def lookup(plugin_id: str) -> str | None:
+        plugin = plugins.get(plugin_id)
+        if plugin is None or plugin.get("installed") is False:
+            return None  # catalog-only entries aren't on this Gateway
+        runtime = plugin.get("runtime")
+        runtime = runtime if isinstance(runtime, dict) else {}
+        state = runtime.get("state")
+        if state == "active":
+            return ""
+        return str(runtime.get("error") or state or "not loaded")
+
+    for field, plugin_id in requested:
+        plugin = plugins.get(plugin_id) or {}
+        origin = plugin.get("origin")
+        section = field.split(".")[3]
+        if plugin.get("installed") is not False and origin not in (
+            None,
+            PLUGIN_ORIGINS[section],
+        ):
+            raise lifecycle.LifecycleError(
+                common_plugins.not_found_code("openclaw"),
+                f"OpenClaw plugin {plugin_id!r} was not found in {section}; "
+                f"the Gateway's copy has origin {origin}",
+                metadata={"field": field, "plugin": plugin_id, "origin": origin},
+            )
+    common_plugins.check_requested(
+        requested,
+        lookup,
+        harness="openclaw",
+        label="OpenClaw",
+    )
+
+
+def _raise_plugin_config_issues(output: str, settings: dict[str, Any]) -> None:
+    """Report a plugin setting ``openclaw config validate --json`` rejects."""
+    try:
+        report = json.loads(output)
+    except ValueError:
+        return
+    issues = report.get("issues") if isinstance(report, dict) else None
+    for issue in issues if isinstance(issues, list) else []:
+        path = issue.get("path") if isinstance(issue, dict) else None
+        if isinstance(path, str) and path.startswith("plugins."):
+            message = str(issue.get("message", "invalid value"))
+            raise lifecycle.LifecycleError(
+                "openclaw_invalid_configuration",
+                f"OpenClaw rejected plugin setting {path}: {message}",
+                metadata={
+                    "field": _plugin_setting_field(settings, path),
+                    "detail": message,
+                },
+            )
+
+
 def _openclaw_config(
     config: contract.AgentConfig,
     context: contract.RuntimeContext,
@@ -461,6 +839,8 @@ def _openclaw_config(
     port: int,
     token_env: str,
     service_mode: bool = False,
+    dashboard: bool = False,
+    skill_plan: openclaw_skills.SkillPlan | None = None,
 ) -> dict[str, Any]:
     model = _selected_model(config)
     model_id = _model_id(model)
@@ -472,6 +852,16 @@ def _openclaw_config(
             "openclaw_invalid_configuration",
             "OpenClaw supports_usage_in_streaming must be a boolean and requires models.base_url",
             metadata={"field": "models.settings.supports_usage_in_streaming"},
+        )
+    # The descriptor's model extension schema limits api to OpenClaw's request
+    # adapters; it selects the wire protocol and where the key goes, such as
+    # x-api-key for anthropic-messages.
+    api = model.extensions.get("api", "openai-completions")
+    if "api" in model.extensions and model.base_url is None:
+        raise lifecycle.LifecycleError(
+            "openclaw_invalid_configuration",
+            "OpenClaw model api requires models.base_url",
+            metadata={"field": "models.api"},
         )
     model_ref = f"{model.provider}/{model_id}"
     params = {
@@ -493,7 +883,18 @@ def _openclaw_config(
                 "mode": "token",
                 "token": {"source": "env", "provider": "default", "id": token_env},
             },
-            "controlUi": {"enabled": False},
+            "controlUi": {
+                "enabled": True,
+                "allowedOrigins": [
+                    f"http://127.0.0.1:{port}",
+                    f"http://localhost:{port}",
+                    *native_interfaces.public_origins(
+                        config.harness.settings if config.harness else {}
+                    ),
+                ],
+            }
+            if dashboard
+            else {"enabled": False},
             "http": {"endpoints": {"chatCompletions": {"enabled": True}}},
         },
         "agents": {
@@ -511,15 +912,39 @@ def _openclaw_config(
         },
         "telemetry": {"enabled": False},
         "update": {"checkOnStart": False},
+        "models": {"catalogRefresh": {"enabled": False}},
         "discovery": {"mdns": {"mode": "off"}},
     }
     agent_id = _agent_id(config.harness.settings if config.harness else {})
     result["agents"]["entries"] = {agent_id: {}}
     if config.instructions is not None and config.instructions.system is not None:
         result["agents"]["defaults"]["contextInjection"] = "never"
-    skill_paths = _resolve_skill_paths(config, base_dir)
-    if skill_paths:
-        result["skills"] = {"load": {"extraDirs": skill_paths}}
+        if _native_interfaces_enabled(
+            config.harness.settings if config.harness else {}
+        ):
+            result["plugins"] = {
+                "load": {
+                    "paths": [str(Path(__file__).with_name("native_config").resolve())]
+                },
+                "entries": {
+                    SHARED_CONFIG_PLUGIN: {
+                        "enabled": True,
+                        "hooks": {
+                            "allowConversationAccess": True,
+                            "allowPromptInjection": True,
+                        },
+                        "config": {
+                            "agentId": agent_id,
+                            "systemInstruction": config.instructions.system.content,
+                        },
+                    }
+                },
+            }
+    if skill_plan is None:
+        skill_plan = _skill_plan(config, context, base_dir=base_dir)
+    skills = _skills_section(config, base_dir, skill_plan)
+    if skills:
+        result["skills"] = skills
     if config.tools is not None:
         tools: dict[str, list[str]] = {}
         if config.tools.enabled == []:
@@ -534,12 +959,23 @@ def _openclaw_config(
     mcp = _mcp_config(config)
     if mcp:
         result["mcp"] = {"servers": mcp}
+    settings = config.harness.settings if config.harness else {}
+    for section in NATIVE_SETTING_SECTIONS:
+        if section == "plugins" and section in settings:
+            _merge_plugin_settings(result, settings[section], base_dir=base_dir)
+        elif section in settings:
+            _merge_native_settings(
+                result,
+                section,
+                settings[section],
+                field=f"harness.settings.{section}",
+            )
     provider: dict[str, Any] = {}
     if model.base_url is not None:
         provider.update(
             {
                 "baseUrl": model.base_url,
-                "api": "openai-completions",
+                "api": api,
                 "models": [{"id": model_id, "name": model_id}],
             }
         )
@@ -556,7 +992,7 @@ def _openclaw_config(
             "id": model.api_key_env,
         }
     if provider:
-        result["models"] = {"providers": {model.provider: provider}}
+        result["models"]["providers"] = {model.provider: provider}
     channel_config = _channel_config(
         config.harness.settings if config.harness else {}, agent_id=agent_id
     )
@@ -629,18 +1065,29 @@ async def _command_output(
     *args: str,
     env: dict[str, str],
     timeout: float,
+    process_group: bool = False,
+    on_failure: Callable[[str], None] | None = None,
 ) -> str:
+    """Run one OpenClaw CLI command and return its standard output.
+
+    ``on_failure`` may raise a more specific error from a failed command's output.
+    With ``process_group``, the command runs in its own process group so a
+    timeout or cancellation also stops any child it started, and reaping is
+    bounded even if a descendant keeps the output pipes open.
+    """
+    own_group = process_group and os.name != "nt"
     process = await asyncio.create_subprocess_exec(
         str(command),
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
+        start_new_session=own_group,
     )
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
     except TimeoutError as error:
-        await _kill_and_reap(process)
+        await _kill_and_reap(process, process_group=process_group)
         command_context = " ".join(args)
         raise lifecycle.LifecycleError(
             "openclaw_command_timeout",
@@ -649,9 +1096,11 @@ async def _command_output(
             metadata={"command": command_context, "timeout_seconds": timeout},
         ) from error
     except asyncio.CancelledError:
-        await _kill_and_reap(process)
+        await _kill_and_reap(process, process_group=process_group)
         raise
     if process.returncode != 0:
+        if on_failure is not None:
+            on_failure(stdout.decode(errors="replace").strip())
         stderr_detail = stderr.decode(errors="replace").strip()
         stdout_detail = stdout.decode(errors="replace").strip()
         detail = stderr_detail or stdout_detail
@@ -663,13 +1112,155 @@ async def _command_output(
     return stdout.decode(errors="replace").strip()
 
 
-async def _kill_and_reap(process: asyncio.subprocess.Process) -> None:
+async def _apply_skill_status(
+    skill_plan: openclaw_skills.SkillPlan,
+    command: Path,
+    *,
+    agent_id: str,
+    env: dict[str, str],
+    timeout: float,
+    rewrite: Callable[[], None] | None = None,
+) -> None:
+    """Refine the skill report with ``openclaw skills list`` for the agent.
+
+    The list applies OpenClaw's own loading and eligibility rules to the
+    generated configuration. Without it, the report keeps what Fabric found.
+    The list names each skill's source but not its folder, so ``openclaw
+    skills info`` locates the loaded copy of each name the list leaves open
+    (:func:`~nemo_fabric_adapters.openclaw.skills.names_to_locate`).
+    With ``rewrite``, which writes ``skill_plan.extra_dirs`` to the generated
+    configuration, a winning copy OpenClaw refuses under an explicit
+    duplicate policy is replaced by the next copy and the list runs again.
+    """
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    listed = False
+    while (remaining := deadline - loop.time()) > 0:
+        try:
+            status = json.loads(
+                await _command_output(
+                    command,
+                    "skills",
+                    "list",
+                    "--json",
+                    "--agent",
+                    agent_id,
+                    env=env,
+                    timeout=remaining,
+                    process_group=True,
+                )
+            )
+        except (lifecycle.LifecycleError, OSError, ValueError):
+            # Without the list, a left-out extension skill that may hide a
+            # configured skill can't be ruled out.
+            openclaw_skills.refuse_unlisted_extension_clashes(skill_plan)
+            logger.warning(
+                "OpenClaw could not list its skills; the skill report shows what "
+                "NeMo Fabric configured",
+                exc_info=True,
+            )
+            return
+        located = await _locate_skills(
+            command,
+            openclaw_skills.names_to_locate(skill_plan, status),
+            agent_id=agent_id,
+            env=env,
+            timeout=deadline - loop.time(),
+        )
+        listed = True
+        if not openclaw_skills.apply_status(
+            skill_plan, status, located=located, fallback=rewrite is not None
+        ):
+            return
+        assert rewrite is not None
+        rewrite()
+    if not listed:
+        # The deadline passed before any list ran.
+        openclaw_skills.refuse_unlisted_extension_clashes(skill_plan)
+
+
+async def _locate_skills(
+    command: Path,
+    names: list[str],
+    *,
+    agent_id: str,
+    env: dict[str, str],
+    timeout: float,
+) -> dict[str, openclaw_skills.LocatedCopy]:
+    """Return the copy ``openclaw skills info --json`` says loads, for each name.
+
+    A few commands run at once. A name that cannot be located is left out,
+    so the report keeps what the list and Fabric's own rules say about it.
+    So is a name that starts with ``-``, which the command would read as an
+    option.
+    """
+
+    names = [name for name in names if not name.startswith("-")]
+    limit = asyncio.Semaphore(SKILL_INFO_CONCURRENCY)
+
+    async def locate(name: str) -> openclaw_skills.LocatedCopy | None:
+        async with limit:
+            try:
+                return openclaw_skills.located_copy(
+                    json.loads(
+                        await _command_output(
+                            command,
+                            "skills",
+                            "info",
+                            name,
+                            "--json",
+                            "--agent",
+                            agent_id,
+                            env=env,
+                            timeout=timeout,
+                            process_group=True,
+                        )
+                    )
+                )
+            except (lifecycle.LifecycleError, OSError, ValueError):
+                logger.warning(
+                    "OpenClaw could not show skill %r; the skill report may not "
+                    "say which copy of it loads",
+                    name,
+                    exc_info=True,
+                )
+                return None
+
+    if not names or timeout <= 0:
+        return {}
+    try:
+        found = await asyncio.wait_for(
+            asyncio.gather(*(locate(name) for name in names)), timeout=timeout
+        )
+    except TimeoutError:
+        logger.warning("OpenClaw did not show its skills before the deadline")
+        return {}
+    return {name: where for name, where in zip(names, found) if where is not None}
+
+
+async def _kill_and_reap(
+    process: asyncio.subprocess.Process, *, process_group: bool = False
+) -> None:
+    """Kill a command (and its process group when requested) and reap it."""
+    if process_group and os.name != "nt":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     if process.returncode is None:
         try:
             process.kill()
         except ProcessLookupError:
             pass
-    await process.communicate()
+    if not process_group:
+        await process.communicate()
+        return
+    try:
+        await asyncio.wait_for(process.communicate(), timeout=COMMAND_REAP_SECONDS)
+    except TimeoutError:
+        # A descendant outside the group still holds the pipes; stop waiting.
+        logger.warning("OpenClaw command output pipes stayed open after kill")
 
 
 async def _capture_stream(
@@ -780,47 +1371,31 @@ def _write_service_connection(
     gateway_url: str,
     token: str,
     agent_id: str,
+    skills: dict[str, Any] | None = None,
+    state_dir: str | None = None,
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path.parent, 0o700)
-    payload = (
-        json.dumps(
-            {
-                "gateway_url": gateway_url,
-                "gateway_token": token,
-                "agent_id": agent_id,
-            }
-        )
-        + "\n"
-    )
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-    )
-    try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            descriptor = -1
-            stream.write(payload)
-        os.replace(temporary_name, path)
-    except BaseException:
-        if descriptor >= 0:
-            os.close(descriptor)
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        raise
+    connection: dict[str, Any] = {
+        "gateway_url": gateway_url,
+        "gateway_token": token,
+        "agent_id": agent_id,
+        **({"native_state_dir": state_dir} if state_dir is not None else {}),
+    }
+    if skills:
+        # The prepared Gateway's skill report, for runtimes that connect to it.
+        connection["skills"] = skills
+    local_interfaces.write_private_file(path, json.dumps(connection) + "\n")
 
 
-def _read_service_connection(path: Path) -> tuple[str, str, str]:
+def _read_service_connection(
+    path: Path,
+) -> tuple[str, str, str, dict[str, Any] | None]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
         gateway_url = _gateway_endpoint(value["gateway_url"])
         token = value["gateway_token"]
         agent_id = value["agent_id"]
-    except (OSError, KeyError, TypeError, ValueError) as error:
+        skills = value.get("skills")
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
         raise lifecycle.LifecycleError(
             "openclaw_invalid_service_context",
             "OpenClaw service connection context is invalid",
@@ -830,18 +1405,20 @@ def _read_service_connection(path: Path) -> tuple[str, str, str]:
         or not token
         or not isinstance(agent_id, str)
         or not agent_id
+        or (skills is not None and not isinstance(skills, dict))
     ):
         raise lifecycle.LifecycleError(
             "openclaw_invalid_service_context",
             "OpenClaw service connection context is invalid",
         )
-    return gateway_url, token, agent_id
+    return gateway_url, token, agent_id, skills
 
 
 class OpenClawRuntime:
     """One OpenClaw Gateway lifecycle or runtime-scoped connection."""
 
     def __init__(self) -> None:
+        """Create an unstarted runtime with no OpenClaw Gateway."""
         self._client: httpx.AsyncClient | None = None
         self._config: contract.AgentConfig | None = None
         self._context: contract.RuntimeContext | None = None
@@ -854,8 +1431,11 @@ class OpenClawRuntime:
         self._gateway_failed = asyncio.Event()
         self._stopping = False
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._state_config_path: Path | None = None
         self._port: int | None = None
         self._token: str | None = None
+        self._dashboard_token_path: Path | None = None
+        self._interface_directory: Path | None = None
         self._gateway_url: str | None = None
         self._agent_id = "default"
         self._shutdown_timeout = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS
@@ -863,7 +1443,15 @@ class OpenClawRuntime:
         self._signal_handler: Any = None
         self._windows_job: int | None = None
         self._service_host = False
+        self._native_session: sessions.NativeSession | None = None
+        self._session_client: gateway.SessionClient | None = None
+        self._session_deadline: float | None = None
         self._active_invoke_task: asyncio.Task | None = None
+        self._command_env: dict[str, str] | None = None
+        self._mcp_transports: dict[str, str] = {}
+        self._mcp_warned: set[str] = set()
+        self._mcp_status_failed = False
+        self._skills_report: dict[str, Any] | None = None
 
     async def check(self, level: str) -> dict[str, Any]:
         """Check Gateway or runtime health using native endpoints.
@@ -931,6 +1519,11 @@ class OpenClawRuntime:
                 if service_host
                 else "stopped"
                 if reason == "agent_exited"
+                else "unknown"
+                if config is not None
+                and _native_interfaces_enabled(
+                    config.harness.settings if config.harness else {}
+                )
                 else (
                     "busy"
                     if self._active_invoke_task is not None
@@ -1026,7 +1619,8 @@ class OpenClawRuntime:
                     valid
                     and not service_host
                     and not any(
-                        model["id"] == f"openclaw/{agent_id}" for model in models
+                        model["id"] == f"openclaw/{agent_id.lower()}"
+                        for model in models
                     )
                 ):
                     return observed("failed", "endpoint_unavailable")
@@ -1039,16 +1633,35 @@ class OpenClawRuntime:
         return observed("passed", None)
 
     async def start(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Write the OpenClaw configuration and start or attach to the Gateway."""
+        self._stopping = False
         config: contract.AgentConfig = payload["config"]
         context = contract.RuntimeContext.from_mapping(payload["runtime_context"])
         settings = config.harness.settings if config.harness else {}
         base_dir = Path(common_utils.base_dir(payload)).resolve()
+        self._session_deadline = asyncio.get_running_loop().time() + _positive_setting(
+            settings, "startup_timeout_seconds", DEFAULT_STARTUP_TIMEOUT_SECONDS
+        )
         service = payload.get("service")
         if service is not None and not isinstance(service, dict):
             raise lifecycle.LifecycleError(
                 "openclaw_invalid_service_context",
                 "OpenClaw service context must be an object",
             )
+        if service is not None and "interfaces" in settings:
+            raise lifecycle.LifecycleError(
+                "openclaw_interfaces_require_managed_runtime",
+                "OpenClaw interfaces require a managed runtime",
+                metadata={"field": "harness.settings.interfaces"},
+            )
+        _agent_id(settings)
+        dashboard_port = _dashboard_port(settings)
+        if native_interfaces.enabled(settings, "terminal") and os.name != "posix":
+            raise lifecycle.LifecycleError(
+                "openclaw_terminal_platform_unsupported",
+                "Managed OpenClaw terminal requires POSIX",
+            )
+        native_interfaces.public_origins(settings)
         self._service_host = service is not None and service.get("operation") in {
             "prepare",
             "attach",
@@ -1058,10 +1671,47 @@ class OpenClawRuntime:
         )
         model = _selected_model(config)
         if service is not None and service.get("operation") == "connect":
-            await self._connect_service_runtime(config, context, settings, service)
-            return None
+            try:
+                await self._connect_service_runtime(config, context, settings, service)
+                if context.state_dir:
+                    connection = json.loads(
+                        Path(service["connection_path"]).read_text()
+                    )
+                    owned_state = connection.get("native_state_dir")
+                    if not isinstance(owned_state, str):
+                        raise lifecycle.LifecycleError(
+                            "session_resume_unsupported",
+                            "Caller-owned services do not expose retained session storage",
+                        )
+                    if Path(owned_state).resolve() != Path(context.state_dir).resolve():
+                        raise lifecycle.LifecycleError(
+                            "session_incompatible",
+                            "Service session storage does not match the selected namespace",
+                        )
+                    self._session_client = gateway.SessionClient(
+                        self._gateway_url, connection["gateway_token"]
+                    )
+                    self._native_session = await sessions.open_session(
+                        context, self._agent_id, self._session_call
+                    )
+                    self._client.headers["x-openclaw-session-key"] = (
+                        self._native_session.key
+                    )
+                    self._session_deadline = None
+                    return self._native_session.start_output()
+                return None
+            except BaseException:
+                await self.stop()
+                raise
         if service is not None and service.get("operation") == "attach":
+            if context.state_dir or context.session_ref is not None:
+                raise lifecycle.LifecycleError(
+                    "session_resume_unsupported",
+                    "Caller-owned services do not expose retained session storage",
+                )
             return await self._attach_service(config, context, settings, service)
+        if context.state_dir:
+            _dashboard_token_path(context, base_dir).unlink(missing_ok=True)
         child_env = common_utils.virtualenv_subprocess_env()
         child_env.update(context.environment.env)
         if model.api_key_env is not None and not child_env.get(model.api_key_env):
@@ -1084,8 +1734,15 @@ class OpenClawRuntime:
         startup_timeout = _positive_setting(
             settings, "startup_timeout_seconds", DEFAULT_STARTUP_TIMEOUT_SECONDS
         )
+        # One deadline covers every startup step, so start ends within it.
+        startup_deadline = asyncio.get_running_loop().time() + startup_timeout
+        self._session_deadline = startup_deadline
+
+        def startup_remaining() -> float:
+            return max(startup_deadline - asyncio.get_running_loop().time(), 0.0)
+
         version_output = await _command_output(
-            command, "--version", env=child_env, timeout=startup_timeout
+            command, "--version", env=child_env, timeout=startup_remaining()
         )
         version = _validate_openclaw_version(version_output)
         from nemo_fabric_adapters.common.provenance import record_version
@@ -1098,17 +1755,62 @@ class OpenClawRuntime:
             origin="observed",
             kind="component",
         )
+        # Reading skills may run node, so keep it off the event loop. The
+        # folder scans count against the startup deadline too, not only node.
+        try:
+            skill_plan = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _skill_plan,
+                    config,
+                    context,
+                    base_dir=base_dir,
+                    command=command,
+                    env=child_env,
+                    timeout=min(
+                        openclaw_skills.READER_TIMEOUT_SECONDS, startup_remaining()
+                    ),
+                ),
+                timeout=startup_remaining(),
+            )
+        except TimeoutError as error:
+            raise lifecycle.LifecycleError(
+                "openclaw_skills_start_timeout",
+                "OpenClaw skills were not read before the startup timeout",
+                retryable=True,
+            ) from error
 
-        port = _select_port(settings)
+        if dashboard_port is None:
+            port = _select_port(settings)
+        else:
+            port = dashboard_port
+            for candidate in (port, port + 2):
+                if not _port_available(candidate):
+                    raise lifecycle.LifecycleError(
+                        "openclaw_interface_port_unavailable",
+                        f"OpenClaw dashboard port {candidate} is already in use",
+                        metadata={
+                            "field": "harness.settings.interfaces.dashboard.port",
+                            "port": candidate,
+                        },
+                    )
 
         # Generate a one-time use token for the OpenClaw gateway
         token = secrets.token_urlsafe(48)
         token_env = "OPENCLAW_GATEWAY_TOKEN"
 
         temp_dir = tempfile.TemporaryDirectory(prefix="nemo-fabric-openclaw-")
-        state_dir = Path(temp_dir.name) / "state"
-        state_dir.mkdir(mode=0o700)
-        config_path = Path(temp_dir.name) / "openclaw.json"
+        state_dir = (
+            Path(context.state_dir)
+            if context.state_dir
+            else Path(temp_dir.name) / "state"
+        )
+        state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_dir.chmod(0o700)
+        if context.session_ref is not None and not context.state_dir:
+            temp_dir.cleanup()
+            raise lifecycle.LifecycleError(
+                "session_storage_required", "Durable sessions require retained storage"
+            )
         generated = _openclaw_config(
             config,
             context,
@@ -1116,31 +1818,77 @@ class OpenClawRuntime:
             port=port,
             token_env=token_env,
             service_mode=service is not None and service.get("operation") == "prepare",
+            dashboard=dashboard_port is not None,
+            skill_plan=skill_plan,
         )
-        config_path.write_text(json.dumps(generated, indent=2) + "\n", encoding="utf-8")
-        config_path.chmod(0o600)
+        plugin_section = generated.get("plugins", {})
+        if context.state_dir:
+            # The agent's plugin commands write through the include.
+            state_config = openclaw_plugins.state_folder(state_dir)
+            plugin_section = openclaw_plugins.prepare(
+                state_config, generated.pop("plugins", {})
+            )
+            generated["plugins"] = dict(openclaw_plugins.INCLUDE)
+            config_path = state_config / openclaw_plugins.CONFIG_FILE
+            self._state_config_path = config_path
+        else:
+            config_path = Path(temp_dir.name) / "openclaw.json"
+
+        def write_config() -> None:
+            text = json.dumps(generated, indent=2) + "\n"
+            if context.state_dir:
+                local_interfaces.write_private_file(config_path, text)
+            else:
+                config_path.write_text(text, encoding="utf-8")
+                config_path.chmod(0o600)
+
+        write_config()
         child_env.update(
             {
                 "OPENCLAW_CONFIG_PATH": str(config_path),
                 "OPENCLAW_STATE_DIR": str(state_dir),
-                "OPENCLAW_CONFIG_READONLY": "1",  # Tells OpenClaw to treat the configuration as read-only
                 token_env: token,
                 "DO_NOT_TRACK": "1",  # opt out of tracking
             }
         )
+        if not context.state_dir:
+            child_env["OPENCLAW_CONFIG_READONLY"] = "1"
         self._temp_dir = temp_dir
         try:
             self._shutdown_timeout = _positive_setting(
                 settings, "shutdown_timeout_seconds", DEFAULT_SHUTDOWN_TIMEOUT_SECONDS
             )
+            # OpenClaw loads only the selected shipped skills, from a copy that
+            # lives and is removed with this runtime.
+            bundled_dir = openclaw_skills.stage_bundled(
+                skill_plan, Path(temp_dir.name) / "bundled"
+            )
+            if bundled_dir is not None:
+                child_env[openclaw_skills.BUNDLED_SKILLS_ENV] = str(bundled_dir)
             await _command_output(
                 command,
                 "config",
                 "validate",
                 "--json",
                 env=child_env,
-                timeout=startup_timeout,
+                timeout=startup_remaining(),
+                on_failure=lambda output: _raise_plugin_config_issues(output, settings),
             )
+            if skill_plan.needs_status:
+
+                def rewrite_skills() -> None:
+                    generated["skills"] = _skills_section(config, base_dir, skill_plan)
+                    write_config()
+
+                await _apply_skill_status(
+                    skill_plan,
+                    command,
+                    agent_id=_agent_id(settings),
+                    env=child_env,
+                    timeout=min(SKILL_STATUS_TIMEOUT_SECONDS, startup_remaining()),
+                    rewrite=rewrite_skills,
+                )
+            skill_plan.warn()
             if os.name == "nt":
                 try:
                     self._windows_job = _windows_job.create_kill_on_close_job()
@@ -1152,8 +1900,20 @@ class OpenClawRuntime:
             gateway_command = _gateway_command(
                 command,
                 port=port,
-                prefix=await _parent_death_prefix(timeout=startup_timeout),
+                prefix=await _parent_death_prefix(timeout=startup_remaining()),
             )
+            inherited_lock: tuple[int, ...] = ()
+            if os.name != "nt" and "FABRIC_STATE_LOCK_FD" in child_env:
+                try:
+                    descriptor = int(child_env["FABRIC_STATE_LOCK_FD"])
+                    if descriptor < 3:
+                        raise ValueError("invalid writer lock")
+                    os.fstat(descriptor)
+                    inherited_lock = (descriptor,)
+                except (ValueError, OSError) as error:
+                    raise lifecycle.LifecycleError(
+                        "session_lock_invalid", "Inherited state lock is unavailable"
+                    ) from error
             self._process = await asyncio.create_subprocess_exec(
                 *gateway_command,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -1161,6 +1921,7 @@ class OpenClawRuntime:
                 stderr=asyncio.subprocess.PIPE,
                 env=child_env,
                 start_new_session=os.name != "nt",
+                **({"pass_fds": inherited_lock} if inherited_lock else {}),
             )
             if self._windows_job is not None:
                 try:
@@ -1179,7 +1940,35 @@ class OpenClawRuntime:
                 ),
             ]
             self._install_signal_handlers()
-            await self._wait_started(port, token, startup_timeout)
+            await self._wait_started(port, token, startup_remaining())
+            await _check_plugins(
+                port, token, _requested_plugins(settings), timeout=startup_remaining()
+            )
+            if SHARED_CONFIG_PLUGIN in plugin_section.get("entries", {}):
+                await self._verify_shared_configuration(
+                    port, token, _agent_id(settings), startup_remaining()
+                )
+            if dashboard_port is not None:
+                token_path = _dashboard_token_path(context, base_dir)
+                local_interfaces.write_private_file(token_path, token)
+                self._dashboard_token_path = token_path
+            if _native_interfaces_enabled(settings):
+                self._interface_directory = _dashboard_token_path(
+                    context, base_dir
+                ).parent
+                native_interfaces.publish(
+                    self._interface_directory,
+                    runtime_id=context.runtime_id,
+                    port=port,
+                    token=token,
+                    command=command,
+                    workspace=str(
+                        Path(context.environment.workspace or base_dir).resolve()
+                    ),
+                    agent_id=_agent_id(settings),
+                    dashboard=dashboard_port is not None,
+                    terminal=native_interfaces.enabled(settings, "terminal"),
+                )
             self._client = httpx.AsyncClient(
                 headers={"authorization": f"Bearer {token}"},
                 http2=True,
@@ -1198,6 +1987,14 @@ class OpenClawRuntime:
             self._monitor_task = asyncio.create_task(
                 self._monitor_gateway(self._process, self._client, port)
             )
+        except asyncio.CancelledError:
+            try:
+                await self.stop()
+            except Exception:
+                logger.error(
+                    "OpenClaw cleanup failed after startup cancellation", exc_info=True
+                )
+            raise
         except BaseException:
             await self.stop()
             raise
@@ -1205,10 +2002,17 @@ class OpenClawRuntime:
         self._config = config
         self._context = context
         self._command = command
+        self._command_env = child_env
+        self._skills_report = skill_plan.report()
+        self._mcp_transports = {
+            name: server["transport"]
+            for name, server in generated.get("mcp", {}).get("servers", {}).items()
+        }
         self._port = port
         self._token = token
         self._gateway_url = f"http://127.0.0.1:{port}"
         self._agent_id = _agent_id(settings)
+        self._session_client = gateway.SessionClient(self._gateway_url, token)
         if service is not None and service.get("operation") == "prepare":
             connection_path = Path(service["connection_path"])
             _write_service_connection(
@@ -1216,13 +2020,45 @@ class OpenClawRuntime:
                 gateway_url=self._gateway_url,
                 token=token,
                 agent_id=self._agent_id,
+                skills=self._skills_report,
+                state_dir=str(state_dir) if context.state_dir else None,
             )
             return self._service_info(
                 self._gateway_url,
                 self._agent_id,
                 openclaw_version=version,
             )
+        try:
+            self._native_session = await sessions.open_session(
+                context, self._agent_id, self._session_call, recover_orphaned=True
+            )
+            if self._native_session:
+                self._client.headers["x-openclaw-session-key"] = (
+                    self._native_session.key
+                )
+                self._session_deadline = None
+                return self._native_session.start_output()
+        except BaseException:
+            await self.stop()
+            raise
         return None
+
+    async def _session_call(
+        self, method: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        if self._session_client is None:
+            raise lifecycle.LifecycleError(
+                "session_resume_unsupported", "Native session management is unavailable"
+            )
+        timeout = (
+            min(
+                15.0,
+                max(self._session_deadline - asyncio.get_running_loop().time(), 0.0),
+            )
+            if self._session_deadline is not None
+            else 15.0
+        )
+        return await self._session_client.call(method, params, timeout=timeout)
 
     def _client_for(self, settings: dict[str, Any], token: str) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -1323,9 +2159,14 @@ class OpenClawRuntime:
         settings: dict[str, Any],
         service: dict[str, Any],
     ) -> None:
-        gateway_url, token, agent_id = _read_service_connection(
+        gateway_url, token, agent_id, skills = _read_service_connection(
             Path(service["connection_path"])
         )
+        if settings.get("agent_id") is not None and agent_id != _agent_id(settings):
+            raise lifecycle.LifecycleError(
+                "openclaw_invalid_service_reference",
+                "OpenClaw service reference agent_id conflicts with harness.settings.agent_id",
+            )
         client = self._client_for(settings, token)
         try:
             await self._probe_gateway(client, gateway_url, agent_id)
@@ -1337,6 +2178,7 @@ class OpenClawRuntime:
         self._context = context
         self._gateway_url = gateway_url
         self._agent_id = agent_id
+        self._skills_report = skills
 
     async def _attach_service(
         self,
@@ -1583,10 +2425,7 @@ class OpenClawRuntime:
         process = self._process
         if process is None or process.returncode is not None:
             return
-        try:
-            os.killpg(process.pid, signum)
-        except ProcessLookupError:
-            pass
+        common_utils.signal_process_group(process.pid, signum)
 
     async def _wait_started(self, port: int, token: str, timeout: float) -> None:
         deadline = asyncio.get_running_loop().time() + timeout
@@ -1603,10 +2442,14 @@ class OpenClawRuntime:
                         metadata={"detail": detail[-2000:]},
                     )
                 try:
-                    response = await client.get(f"http://127.0.0.1:{port}/startupz")
+                    # A request can't outlast the startup deadline.
+                    response = await asyncio.wait_for(
+                        client.get(f"http://127.0.0.1:{port}/startupz"),
+                        timeout=deadline - asyncio.get_running_loop().time(),
+                    )
                     if response.status_code == 200:
                         return
-                except httpx.RequestError:
+                except (httpx.RequestError, TimeoutError):
                     pass
                 await asyncio.sleep(0.05)
         raise lifecycle.LifecycleError(
@@ -1615,11 +2458,41 @@ class OpenClawRuntime:
             retryable=True,
         )
 
+    async def _verify_shared_configuration(
+        self, port: int, token: str, agent_id: str, timeout: float
+    ) -> None:
+        try:
+            async with asyncio.timeout(timeout):
+                async with httpx.AsyncClient(
+                    headers={"authorization": f"Bearer {token}"},
+                    timeout=min(timeout, 5.0),
+                    trust_env=False,
+                ) as client:
+                    response = await client.get(
+                        f"http://127.0.0.1:{port}/fabric/shared-config/health"
+                    )
+                    response.raise_for_status()
+                    status = response.json()
+                    if status == {"ready": True, "agent_id": agent_id.lower()}:
+                        return
+        except (httpx.HTTPError, ValueError, TimeoutError):
+            pass
+        raise lifecycle.LifecycleError(
+            "openclaw_shared_configuration_unavailable",
+            "OpenClaw shared instruction plugin or before_prompt_build hook is unavailable for the selected agent",
+            metadata={"field": "instructions.system", "agent_id": agent_id},
+        )
+
     async def invoke(
         self,
         request: contract.AgentRunRequest,
         context: contract.RuntimeContext,
     ) -> contract.AgentRunResult:
+        """Run one Gateway turn and report skills and MCP availability with its result."""
+        if self._stopping:
+            raise lifecycle.LifecycleError(
+                "host_stopping", "OpenClaw runtime cleanup is pending"
+            )
         gateway_url = self._gateway_url
         if gateway_url is None and self._port is not None:
             gateway_url = f"http://127.0.0.1:{self._port}"
@@ -1640,7 +2513,9 @@ class OpenClawRuntime:
         instruction = (
             self._config.instructions.system if self._config.instructions else None
         )
-        if instruction is not None:
+        if instruction is not None and not _native_interfaces_enabled(
+            self._config.harness.settings if self._config.harness else {}
+        ):
             messages.append({"role": "system", "content": instruction.content})
         messages.append(
             {
@@ -1649,8 +2524,28 @@ class OpenClawRuntime:
             }
         )
         model = _selected_model(self._config)
+        deadline = lifecycle.invocation_deadline(context)
+        native_session = self._native_session
+        turn_started = False
+        turn_finished = False
         try:
-            async with asyncio.timeout_at(lifecycle.invocation_deadline(context)):
+            async with asyncio.timeout_at(deadline):
+                if native_session:
+                    ready = await native_session.begin_turn(
+                        context, acknowledge_recovery=request.acknowledge_recovery
+                    )
+                    if not ready:
+                        return contract.AgentRunResult(
+                            status=contract.AgentRunStatus.FAILED,
+                            output={},
+                            session_id=native_session.session_id,
+                            error=contract.AgentRunError(
+                                code="session_recovery_required",
+                                message="Inspect native and external state before explicitly continuing",
+                                retryable=False,
+                            ),
+                        )
+                    turn_started = True
                 text, usage = await self._invoke_monitored_gateway(
                     self._client,
                     f"{gateway_url}/v1/chat/completions",
@@ -1661,12 +2556,18 @@ class OpenClawRuntime:
                     user=context.runtime_id,
                     agent_id=self._agent_id,
                 )
+                if native_session:
+                    turn_finished = await native_session.finish_turn()
         except lifecycle.LifecycleError:
             raise
         except httpx.HTTPStatusError as error:
             return contract.AgentRunResult(
                 status=contract.AgentRunStatus.FAILED,
-                output={},
+                output={
+                    **self._skills_output(),
+                    **await self._mcp_output(context.runtime_id, deadline),
+                },
+                session_id=native_session.session_id if native_session else None,
                 error=contract.AgentRunError(
                     code="openclaw_http_error",
                     message=f"OpenClaw Gateway returned HTTP status {error.response.status_code}",
@@ -1683,7 +2584,8 @@ class OpenClawRuntime:
         except TimeoutError:
             return contract.AgentRunResult(
                 status=contract.AgentRunStatus.FAILED,
-                output={},
+                output=self._skills_output(),
+                session_id=native_session.session_id if native_session else None,
                 error=contract.AgentRunError(
                     code="timeout",
                     message="OpenClaw invocation timed out",
@@ -1695,15 +2597,117 @@ class OpenClawRuntime:
                 "openclaw_invalid_response",
                 "OpenClaw Gateway returned an invalid response",
             ) from error
+        finally:
+            if native_session and turn_started and not turn_finished:
+                native_session.recovery_required = True
+        recovery_error = (
+            contract.AgentRunError(
+                code="session_recovery_required",
+                message="Native turn completion could not be confirmed. Inspect native and external state before explicitly continuing.",
+                retryable=False,
+            )
+            if native_session and not turn_finished
+            else None
+        )
         return contract.AgentRunResult(
-            status=contract.AgentRunStatus.SUCCEEDED,
-            output={"response": text},
+            status=contract.AgentRunStatus.FAILED
+            if recovery_error
+            else contract.AgentRunStatus.SUCCEEDED,
+            error=recovery_error,
+            output={
+                "response": text,
+                **self._skills_output(),
+                **await self._mcp_output(context.runtime_id, deadline),
+            },
+            session_id=self._native_session.session_id
+            if self._native_session
+            else None,
             usage=usage,
         )
 
+    def _skills_output(self) -> dict[str, Any]:
+        """Return the ``skills`` output block computed at start."""
+
+        report = self._skills_report
+        return {"skills": copy.deepcopy(report)} if report else {}
+
+    async def _mcp_output(self, user: str, deadline: float) -> dict[str, Any]:
+        """Return the ``mcp`` output block from OpenClaw's own session tool inventory.
+
+        OpenClaw connects MCP servers per session, skips a server that fails to
+        start, and retries it on a later run. Its ``tools.effective`` Gateway
+        method reports the current failures without reconnecting any server.
+        """
+
+        command, env, port = self._command, self._command_env, self._port
+        if not self._mcp_transports or command is None or env is None or port is None:
+            return {}
+        # Leave room to reap a killed status command before the invocation deadline.
+        timeout = min(
+            MCP_STATUS_TIMEOUT_SECONDS,
+            deadline - asyncio.get_running_loop().time() - COMMAND_REAP_SECONDS,
+        )
+        if timeout <= 0:
+            return {}
+        try:
+            inventory = json.loads(
+                await _command_output(
+                    command,
+                    "gateway",
+                    "call",
+                    "tools.effective",
+                    "--json",
+                    "--port",
+                    str(port),
+                    "--params",
+                    json.dumps(
+                        {
+                            "sessionKey": self._native_session.key
+                            if self._native_session
+                            else _session_key(self._agent_id, user)
+                        }
+                    ),
+                    env=env,
+                    timeout=timeout,
+                    process_group=True,
+                )
+            )
+        except (lifecycle.LifecycleError, OSError, ValueError):
+            if not self._mcp_status_failed:
+                self._mcp_status_failed = True
+                logger.warning(
+                    "OpenClaw could not report MCP server availability", exc_info=True
+                )
+            return {}
+        unavailable = _unavailable_mcp_servers(inventory, self._mcp_transports)
+        mcp_availability.warn(
+            "OpenClaw",
+            [entry for entry in unavailable if entry["name"] not in self._mcp_warned],
+        )
+        self._mcp_warned.update(entry["name"] for entry in unavailable)
+        block = mcp_availability.output_block(unavailable)
+        return {"mcp": block} if block else {}
+
     async def stop(self) -> None:
+        """Stop the owned Gateway and release runtime state."""
         cancellation: asyncio.CancelledError | None = None
         self._stopping = True
+        if self._interface_directory is not None:
+            if native_interfaces.remove(self._interface_directory):
+                self._interface_directory = None
+        token_path = self._dashboard_token_path
+        if token_path is not None:
+            try:
+                token_path.unlink(missing_ok=True)
+            except OSError:
+                # Keep the path so a later stop can retry.
+                logger.error(
+                    "OpenClaw could not remove its dashboard token at %s",
+                    token_path,
+                    exc_info=True,
+                )
+            else:
+                self._dashboard_token_path = None
         try:
             self._restore_signal_handlers()
         except Exception:
@@ -1729,16 +2733,19 @@ class OpenClawRuntime:
             cancellation = cancellation or error
         except Exception:
             logger.error("OpenClaw could not close its HTTP client", exc_info=True)
-        process, self._process = self._process, None
+        session_client, self._session_client = self._session_client, None
+        try:
+            if session_client is not None:
+                await session_client.close()
+        except asyncio.CancelledError as error:
+            cancellation = cancellation or error
+        process = self._process
         try:
             if process is not None and process.returncode is None:
                 if os.name == "nt":
                     process.terminate()
                 else:
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+                    common_utils.signal_process_group(process.pid, signal.SIGTERM)
                 try:
                     await asyncio.wait_for(
                         process.wait(), timeout=self._shutdown_timeout
@@ -1746,19 +2753,43 @@ class OpenClawRuntime:
                 except (TimeoutError, asyncio.CancelledError) as error:
                     if isinstance(error, asyncio.CancelledError):
                         cancellation = cancellation or error
+                finally:
                     if os.name == "nt":
-                        process.kill()
+                        if process.returncode is None:
+                            process.kill()
                     else:
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                    try:
-                        await process.wait()
-                    except asyncio.CancelledError as error:
-                        cancellation = cancellation or error
-        except Exception:
-            logger.error("OpenClaw Gateway process cleanup failed", exc_info=True)
+                        # Descendants can retain captured pipes after the leader
+                        # exits. Escalate the group, but never fall back to the
+                        # reaped leader's potentially reused PID.
+                        common_utils.signal_process_group(
+                            process.pid,
+                            signal.SIGKILL,
+                            fallback_to_pid=process.returncode is None,
+                        )
+                try:
+                    # A descendant can retain these pipes even after the
+                    # leader is killed. Leave time for the rest of cleanup
+                    # within the host's default stop deadline.
+                    await asyncio.wait_for(
+                        process.wait(), timeout=min(self._shutdown_timeout, 1.0)
+                    )
+                except TimeoutError as error:
+                    if process.returncode is None:
+                        raise lifecycle.LifecycleError(
+                            "cleanup_unconfirmed",
+                            "OpenClaw Gateway cleanup could not be confirmed",
+                        ) from error
+                    logger.warning(
+                        "OpenClaw Gateway cleanup timed out; descendants may "
+                        "retain captured pipes"
+                    )
+                except asyncio.CancelledError as error:
+                    cancellation = cancellation or error
+        except Exception as error:
+            raise lifecycle.LifecycleError(
+                "cleanup_unconfirmed", "OpenClaw Gateway cleanup could not be confirmed"
+            ) from error
+        self._process = None
         windows_job, self._windows_job = self._windows_job, None
         try:
             if windows_job is not None:
@@ -1787,17 +2818,39 @@ class OpenClawRuntime:
                 "OpenClaw could not remove its temporary Gateway configuration",
                 exc_info=True,
             )
+        try:
+            if self._state_config_path is not None:
+                openclaw_plugins.remove_config(self._state_config_path)
+                self._state_config_path = None
+        except Exception:
+            logger.error(
+                "OpenClaw could not remove its retained Gateway configuration",
+                exc_info=True,
+            )
+        self._native_session = None
+        self._session_deadline = None
         self._config = None
         self._context = None
         self._command = None
+        self._command_env = None
+        self._skills_report = None
+        self._mcp_transports = {}
         self._port = None
         self._token = None
         self._gateway_url = None
         self._agent_id = "default"
         self._gateway_failure = None
         self._gateway_failed.clear()
+        if process is not None and process.returncode is None:
+            self._process = process
         if cancellation is not None:
             raise cancellation
+        if self._process is not None:
+            raise lifecycle.LifecycleError(
+                "openclaw_stop_failed",
+                "OpenClaw Gateway is still running after process cleanup",
+                metadata={"pid": self._process.pid},
+            )
 
 
 def main() -> None:

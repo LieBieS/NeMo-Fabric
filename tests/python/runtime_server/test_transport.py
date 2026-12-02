@@ -19,7 +19,34 @@ if sys.platform == "win32":
         "The Unix command bridge requires a Unix platform", allow_module_level=True
     )
 
+from nemo_fabric.errors import FabricRuntimeError
 from nemo_fabric.runtime_server import protocol, transport
+
+
+@pytest.mark.parametrize(
+    "payload", [{"context": []}, {"overrides": []}, {"request_id": " "}]
+)
+async def test_invalid_invocation_payload_is_rejected_before_connection(
+    monkeypatch, socket_path, payload
+):
+    from unittest.mock import AsyncMock
+
+    connect = AsyncMock()
+    monkeypatch.setattr(asyncio, "open_unix_connection", connect)
+    response = await transport.client(
+        {
+            "interface_version": 2,
+            "operation": "invoke",
+            "agent": "researcher",
+            "runtime_id": "runtime-1",
+            "request": {"input": "hello", **payload},
+        },
+        socket_path=socket_path,
+    )
+    assert response["error"]["code"] == "invalid_request"
+    assert response["error"]["effects"] == "none"
+    assert response["changed"] is False
+    connect.assert_not_awaited()
 
 
 @pytest.fixture(name="lifecycle_files")
@@ -334,6 +361,71 @@ async def test_missing_malformed_and_truncated_responses_are_unknown_and_never_r
     assert "PRIVATE" not in str(response)
 
 
+async def test_client_keeps_the_error_cause_from_the_server(
+    host, host_request, mock_fabric, socket_path
+):
+    mock_fabric.start_runtime.side_effect = FabricRuntimeError(
+        "adapter lifecycle start failed: PRIVATE",
+        stage="start",
+        code="openclaw_gateway_start_timeout",
+    )
+
+    async def peer(reader, writer):
+        request = protocol.decode_object(await reader.readline())
+        writer.write(protocol.encode_response(await host.handle(request)))
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_unix_server(peer, path=socket_path)
+    async with server:
+        response = await transport.client(
+            host_request("start"), socket_path=socket_path
+        )
+    assert response["error"]["code"] == "start_failed"
+    assert response["error"]["message"] == (
+        "Fabric could not establish an active runtime. "
+        "Cause: openclaw_gateway_start_timeout."
+    )
+    assert "PRIVATE" not in str(response)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("PRIVATE detail", ""),
+        ("PRIVATE detail. Cause: PRIVATE value.", ""),
+        ("PRIVATE detail. Cause: " + "x" * 65 + ".", ""),
+        ("PRIVATE detail. Cause: gateway_timeout.\nPRIVATE", ""),
+        ("PRIVATE detail. Cause: gateway_timeout.", " Cause: gateway_timeout."),
+    ],
+)
+async def test_client_replaces_server_error_text_except_an_identifier_cause(
+    socket_path, host_request, message, expected
+):
+    async def peer(reader, writer):
+        await reader.readline()
+        response = protocol.envelope(
+            "start",
+            changed=False,
+            error=protocol.ProtocolError("start_failed", "start"),
+        )
+        response["error"]["message"] = message
+        writer.write(json.dumps(response).encode() + b"\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_unix_server(peer, path=socket_path)
+    async with server:
+        response = await transport.client(
+            host_request("start"), socket_path=socket_path
+        )
+    assert response["error"]["code"] == "start_failed"
+    assert response["error"]["message"] == (
+        protocol.MESSAGES["start_failed"] + expected
+    )
+    assert "PRIVATE" not in str(response)
+
+
 async def test_client_timeout_does_not_cancel_or_replay_host_invocation(
     host, host_request, mock_runtime, runtime_factory, mock_fabric, socket_path
 ):
@@ -534,3 +626,126 @@ async def test_startup_preserves_caller_file_at_socket_path(host, socket_path):
     with pytest.raises(OSError):
         await transport.serve(host, socket_path=socket_path, stop_event=asyncio.Event())
     assert socket_path.read_text() == "keep"
+
+
+async def test_invoke_has_no_implicit_transport_deadline(
+    host, host_request, mock_runtime, socket_path, monkeypatch
+):
+    await host.handle(host_request("start"))
+    deadlines = []
+    real_timeout_at = asyncio.timeout_at
+
+    def record_timeout_at(deadline):
+        deadlines.append(deadline)
+        return real_timeout_at(deadline)
+
+    monkeypatch.setattr(asyncio, "timeout_at", record_timeout_at)
+    stop, ready = asyncio.Event(), asyncio.Event()
+    task = asyncio.create_task(
+        transport.serve(
+            host, socket_path=socket_path, stop_event=stop, ready_event=ready
+        )
+    )
+    try:
+        await asyncio.wait_for(ready.wait(), 1)
+        response = await transport.client(
+            host_request("invoke", input="hello"), socket_path=socket_path
+        )
+        assert response["status"] == "succeeded"
+        assert None in deadlines
+        mock_runtime.invoke.assert_awaited_once()
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, 2)
+
+
+@pytest.mark.parametrize("runtime_id", [[], {}, None, 12])
+async def test_invalid_runtime_ids_receive_validation_envelope(
+    host, host_request, socket_path, runtime_id
+):
+    stop, ready = asyncio.Event(), asyncio.Event()
+    task = asyncio.create_task(
+        transport.serve(
+            host, socket_path=socket_path, stop_event=stop, ready_event=ready
+        )
+    )
+    writer = None
+    try:
+        await asyncio.wait_for(ready.wait(), 1)
+        reader, writer = await asyncio.open_unix_connection(socket_path)
+        request = host_request("invoke", input="test", runtime_id=runtime_id)
+        writer.write(json.dumps(request).encode() + b"\n")
+        await writer.drain()
+        response = json.loads(await asyncio.wait_for(reader.readline(), 1))
+        assert response["error"]["code"] == "invalid_request"
+        assert response["error"]["effects"] == "none"
+    finally:
+        if writer is not None:
+            writer.close()
+            await writer.wait_closed()
+        stop.set()
+        await asyncio.wait_for(task, 2)
+
+
+async def test_default_client_accepts_envelope_over_raw_response_budget(
+    mock_runtime, host_request, socket_path
+):
+    result = mock_runtime.invoke.return_value.to_mapping()
+    result["output"] = ""
+    raw_size = len(
+        json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
+    )
+    result["output"] = "x" * (protocol.RESPONSE_LIMIT - raw_size - 20)
+    response = protocol.envelope("invoke", result, changed=None)
+    encoded = protocol.encode_response(
+        response, limit=protocol.response_transport_limit()
+    )
+    assert len(encoded) > protocol.RESPONSE_LIMIT
+
+    async def handle(reader, writer):
+        await reader.readline()
+        writer.write(encoded)
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_unix_server(handle, path=socket_path):
+        received = await asyncio.wait_for(
+            transport.client(
+                host_request("invoke", input="test"), socket_path=socket_path
+            ),
+            5,
+        )
+    assert received == response
+
+
+async def test_uncertain_response_preserves_generated_request_identity(
+    host_request, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    reader = MagicMock(spec=asyncio.StreamReader)
+    reader.readline = AsyncMock(
+        return_value=protocol.encode_response(
+            protocol.envelope(
+                "invoke",
+                error=protocol.ProtocolError("response_too_large", "transport"),
+                changed=None,
+                effects="unknown",
+            )
+        )
+    )
+    writer = MagicMock(spec=asyncio.StreamWriter)
+    writer.drain = AsyncMock()
+    writer.wait_closed = AsyncMock()
+    monkeypatch.setattr(
+        asyncio, "open_unix_connection", AsyncMock(return_value=(reader, writer))
+    )
+    response = await transport.client(host_request("invoke", input={"prompt": "hello"}))
+    sent = json.loads(writer.write.call_args.args[0])
+    assert response["error"]["code"] == "response_too_large"
+    assert response["error"]["effects"] == "unknown"
+    assert response["result"] == {
+        "runtime_id": sent["runtime_id"],
+        "request_id": sent["request"]["request_id"],
+    }

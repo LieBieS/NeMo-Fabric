@@ -110,6 +110,17 @@ Use normalized `FabricConfig` fields for portable configuration:
 - `mcp` maps stdio, HTTP, and streamable HTTP servers into the Codex thread's
   `mcp_servers` configuration. For stdio, set `url` to the executable and pass
   each command-line argument as a separate `args` element.
+- Codex starts the configured MCP servers itself when the runtime starts and
+  leaves out the tools of a server that fails; the runtime starts with the
+  tools of the remaining servers. Every result from that runtime reports the
+  servers whose latest Codex startup status is failed under
+  `output.mcp.unavailable_servers` (`name`, `transport`, and `reason` of
+  `failed`, or `authentication_required` when Codex reports that stored OAuth
+  credentials need reauthentication), and the adapter writes a warning to
+  standard error. Codex error messages are omitted because they can carry
+  credentials. A server that is still starting is not reported, and a new
+  runtime starts every server again. Invalid server configuration, such as an
+  unsupported transport or authentication mode, still fails startup.
 - `skills.paths` names skill directories that contain `SKILL.md`. The adapter
   registers each directory as a process-scoped Codex skill root so Codex can
   select matching skills through its normal discovery behavior.
@@ -161,6 +172,30 @@ The adapter filters the inherited environment. It retains portable OS and
 Codex state variables, the selected model's `api_key_env`, explicit
 `environment.env` values, and variables named by `environment.env_names`
 while clearing unrelated parent-process secrets.
+
+### Explicit skill discovery
+
+Set `harness.settings.skill_discovery: explicit` for a controlled skill
+inventory. Pass the allowed directories via NeMo Fabric's `skills.paths` or the
+Harbor task's skills directory. An explicit run without skill paths must have
+an empty inventory.
+
+Explicit runs require an API key via the selected model's `api_key_env` and
+use a private Codex home. NeMo Fabric disables bundled and plugin discovery and
+turns off the additional executor and orchestrator skill sources. It disables
+ambient skills detected at startup through Codex's per-path configuration,
+then verifies that exactly the requested skill files are enabled. NeMo Fabric
+rejects `config_overrides` in this mode so the discovery check and the thread
+cannot use different overrides.
+
+NeMo Fabric checks the inventory again before each invocation. A mismatch stops
+that invocation before calling the model. Read `output.skills.loaded` for the
+verified names and origins. An empty array represents a verified empty
+inventory. This is a discovery policy. Codex's sandbox controls filesystem
+access separately.
+
+For Harbor, pass `{"skill_discovery": "explicit"}` as
+`fabric_harness_settings`. Use a fresh runtime per evaluation arm.
 
 ## Relay Integration
 

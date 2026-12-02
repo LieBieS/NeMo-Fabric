@@ -8,6 +8,8 @@
 //! identity and policy before operations and exposes bounded sandbox exec;
 //! agent runtime state is outside this provider.
 
+mod strict_json;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{BufRead, Write};
@@ -36,10 +38,8 @@ const DEFAULT_READY_TIMEOUT_SECONDS: u64 = 60;
 const DEFAULT_DELETE_TIMEOUT_SECONDS: u64 = 30;
 // Compressed decimal JSON byte arrays stay below the 3 MiB exec-output limit.
 // Expansion is separately bounded before bytes cross the provider protocol.
-const MAX_COMPRESSED_ARTIFACT_FILE_BYTES: usize = 256 * 1024;
-const MAX_TOTAL_COMPRESSED_ARTIFACT_BYTES: usize = 700 * 1024;
+#[cfg(test)]
 const MAX_ARTIFACT_FILE_BYTES: usize = 1024 * 1024;
-const MAX_TOTAL_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_EXEC_TIMEOUT_SECONDS: u64 = 30;
 const GATEWAY_CALL_TIMEOUT_SECONDS: u64 = 30;
 const MAX_OPERATION_TIMEOUT_SECONDS: u64 = 600;
@@ -59,6 +59,20 @@ pub enum ProviderError {
     /// Standard input or output failed.
     #[error("provider I/O failed: {0}")]
     Io(#[from] std::io::Error),
+    /// A declared artifact exceeded a host-configured budget.
+    #[error(
+        "runtime.response_limits.{limit}={configured} exceeded by {asset:?}: observed {observed}"
+    )]
+    ArtifactLimit {
+        /// Normalized limit name.
+        limit: String,
+        /// Host-configured budget.
+        configured: usize,
+        /// Observed size or count.
+        observed: usize,
+        /// Correlated declared artifact path.
+        asset: String,
+    },
     /// The request violated the provider contract.
     #[error("{message}")]
     Contract {
@@ -80,6 +94,7 @@ impl ProviderError {
     fn code(&self) -> &str {
         match self {
             Self::Io(_) => "provider_io",
+            Self::ArtifactLimit { .. } => "response_limit_exceeded",
             Self::Contract { code, .. } => code,
         }
     }
@@ -212,10 +227,32 @@ where
             environment,
             command,
             timeout_seconds,
-        } => runtime_command(environment, command, timeout_seconds, factory).await,
-        ProviderOperation::CollectArtifacts { environment, paths } => {
-            collect_artifacts(environment, paths, factory).await
+            response_limit_bytes,
+        } => {
+            runtime_command_with_limit(
+                environment,
+                command,
+                timeout_seconds,
+                response_limit_bytes,
+                factory,
+            )
+            .await
         }
+        ProviderOperation::CollectArtifacts {
+            environment,
+            paths,
+            limits,
+        } => match collect_artifacts(environment, paths, limits, factory).await {
+            Err(ProviderError::ArtifactLimit {
+                limit,
+                configured,
+                observed,
+                asset,
+            }) => Ok(
+                json!({"limit": limit, "configured": configured, "observed": observed, "asset": asset}),
+            ),
+            other => other,
+        },
         ProviderOperation::Prepare {
             environment_id,
             environment,
@@ -253,13 +290,34 @@ where
     }
 }
 
+#[cfg(test)]
 async fn runtime_command<F: GatewayFactory>(
     environment: EnvironmentHandle,
     command: TaskCommand,
-    timeout_seconds: u64,
+    timeout_seconds: impl Into<Option<u64>>,
     factory: &F,
 ) -> Result<Value, ProviderError> {
-    if !(1..=320).contains(&timeout_seconds) {
+    runtime_command_with_limit(
+        environment,
+        command,
+        timeout_seconds,
+        4 * 1024 * 1024,
+        factory,
+    )
+    .await
+}
+
+async fn runtime_command_with_limit<F: GatewayFactory>(
+    environment: EnvironmentHandle,
+    command: TaskCommand,
+    timeout_seconds: impl Into<Option<u64>>,
+    response_limit_bytes: usize,
+    factory: &F,
+) -> Result<Value, ProviderError> {
+    let timeout_seconds = timeout_seconds.into();
+    if timeout_seconds == Some(0)
+        || (timeout_seconds.is_none() && !matches!(&command, TaskCommand::Invoke { .. }))
+    {
         return Err(ProviderError::contract(
             "invalid_runtime_command",
             "runtime command timeout is unsupported",
@@ -313,15 +371,20 @@ async fn runtime_command<F: GatewayFactory>(
             "SDK command payload exceeds its limit",
         ));
     }
-    let exec_timeout = remaining(Duration::from_secs(timeout_seconds))?;
+    let exec_timeout = timeout_seconds
+        .map(|seconds| remaining(Duration::from_secs(seconds)))
+        .transpose()?;
     if health_budget.is_some() {
         let index = arguments
             .iter()
             .position(|value| value == "--timeout-seconds")
             .expect("health timeout argument");
-        arguments[index + 1] = exec_timeout.as_secs_f64().to_string();
+        arguments[index + 1] = exec_timeout
+            .expect("health deadline")
+            .as_secs_f64()
+            .to_string();
     }
-    let executed = bounded_gateway_call(
+    let executed = optional_gateway_call(
         "exec",
         exec_timeout,
         client.exec(
@@ -330,20 +393,28 @@ async fn runtime_command<F: GatewayFactory>(
             arguments,
             ExecRequest {
                 workdir: None,
-                environment: HashMap::new(),
+                environment: HashMap::from([(
+                    "FABRIC_RESPONSE_LIMIT_BYTES".into(),
+                    response_limit_bytes.to_string(),
+                )]),
                 timeout: exec_timeout,
                 stdin,
             },
         ),
     )
     .await?;
-    if executed.stdout.len().saturating_add(executed.stderr.len()) > 4 * 1024 * 1024 {
+    if executed.stdout.len().saturating_add(executed.stderr.len()) > response_limit_bytes {
         return Err(ProviderError::contract(
             "response_too_large",
             "task command output exceeded its limit; effects are unknown",
         ));
     }
     if executed.stdout.is_empty() {
+        if matches!(operation, "status" | "result") {
+            strict_json::validate(&executed.stderr).map_err(|_| {
+                ProviderError::contract("invalid_response", "status command returned invalid JSON")
+            })?;
+        }
         let diagnostic: TaskDiagnosticEnvelope =
             serde_json::from_slice(&executed.stderr).map_err(|_| {
                 ProviderError::contract("invalid_response", "task command outcome is unknown")
@@ -353,9 +424,18 @@ async fn runtime_command<F: GatewayFactory>(
             || diagnostic.operation != operation
             || !matches!(diagnostic.status.as_str(), "failed" | "unsupported")
             || !matches!(error.effects.as_str(), "none" | "applied" | "unknown")
+            || (matches!(operation, "status" | "result") && error.effects != "none")
             || !matches!(
                 error.stage.as_str(),
-                "request" | "validation" | "start" | "invoke" | "stop" | "check" | "transport"
+                "request"
+                    | "validation"
+                    | "start"
+                    | "invoke"
+                    | "stop"
+                    | "result"
+                    | "check"
+                    | "status"
+                    | "transport"
             )
             || !valid_diagnostic_code(&error.code)
         {
@@ -364,11 +444,40 @@ async fn runtime_command<F: GatewayFactory>(
                 "task command diagnostic was invalid; effects are unknown",
             ));
         }
-        return Ok(
-            json!({"status": "rejected", "error": {"code": error.code, "stage": error.stage, "effects": error.effects}}),
-        );
+        let details = if error.code == "timeout" && error.stage == "invoke" {
+            bounded_timeout_details(error.details)
+        } else {
+            Map::new()
+        };
+        let mut response = json!({"status": "rejected", "error": {"code": error.code, "stage": error.stage, "effects": error.effects}});
+        if !details.is_empty() {
+            response["error"]["details"] = Value::Object(details);
+        }
+        return Ok(response);
     }
     decode_sdk_command_response(operation, executed.exit_code, &executed.stdout)
+}
+
+fn bounded_timeout_details(details: Map<String, Value>) -> Map<String, Value> {
+    details
+        .into_iter()
+        .filter(|(key, value)| match key.as_str() {
+            "owner" => matches!(value.as_str(), Some("adapter" | "fabric_runtime")),
+            "cause_code" | "native_code" => value.as_str().is_some_and(|code| {
+                !code.is_empty()
+                    && code.len() <= 64
+                    && code.as_bytes()[0].is_ascii_lowercase()
+                    && code
+                        .bytes()
+                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'_')
+            }),
+            "timeout_seconds" => value
+                .as_f64()
+                .is_some_and(|value| value.is_finite() && value >= 0.0),
+            "deadline_millis" => value.as_u64().is_some(),
+            _ => false,
+        })
+        .collect()
 }
 
 fn decode_sdk_command_response(
@@ -386,6 +495,11 @@ fn decode_sdk_command_response(
             "invalid_response",
             "task command output was not one SDK response envelope",
         ));
+    }
+    if matches!(operation, "status" | "result") {
+        strict_json::validate(stdout).map_err(|_| {
+            ProviderError::contract("invalid_response", "status command returned invalid JSON")
+        })?;
     }
     let response: Value = serde_json::from_slice(stdout).map_err(|_| {
         ProviderError::contract("invalid_response", "task command did not return SDK JSON")
@@ -423,6 +537,14 @@ fn decode_sdk_command_response(
     let status = response["status"].as_str().unwrap_or_default();
     let result = &response["result"];
     let error = &response["error"];
+    if matches!(operation, "status" | "result")
+        && (response["changed"] != false || (!error.is_null() && error["effects"] != "none"))
+    {
+        return Err(ProviderError::contract(
+            "invalid_response",
+            "status command reported lifecycle effects",
+        ));
+    }
     if operation == "check" {
         if response["changed"] != false || (!error.is_null() && error["effects"] != "none") {
             return Err(ProviderError::contract(
@@ -466,7 +588,9 @@ fn decode_sdk_command_response(
         if exit_code != 0
             || !error.is_null()
             || (operation == "stop" && !result.is_null())
-            || (operation != "stop" && !result.is_object())
+            || (operation != "stop"
+                && !(operation == "result" && result.is_null())
+                && !result.is_object())
         {
             return Err(ProviderError::contract(
                 "invalid_response",
@@ -495,13 +619,22 @@ fn decode_sdk_command_response(
         .and_then(Value::as_str)
         .unwrap_or_default();
     if exit_code == 0
-        || error.len() != 4
+        || !(error.len() == 4
+            || (error.len() == 5 && error.get("details").is_some_and(Value::is_object)))
         || !error.contains_key("message")
         || error.get("message").and_then(Value::as_str).is_none()
         || !valid_diagnostic_code(code)
         || !matches!(
             stage,
-            "request" | "validation" | "start" | "invoke" | "stop" | "check" | "transport"
+            "request"
+                | "validation"
+                | "start"
+                | "invoke"
+                | "stop"
+                | "check"
+                | "status"
+                | "result"
+                | "transport"
         )
         || !matches!(effects, "none" | "applied" | "unknown")
     {
@@ -510,16 +643,37 @@ fn decode_sdk_command_response(
             "failed SDK command diagnostic was invalid",
         ));
     }
-    Ok(json!({
+    let mut response = json!({
         "status": "rejected",
         "error": {"code": code, "stage": stage, "effects": effects}
-    }))
+    });
+    if code == "timeout" && stage == "invoke" {
+        let details = bounded_timeout_details(
+            error
+                .get("details")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        if !details.is_empty() {
+            response["error"]["details"] = Value::Object(details);
+        }
+    }
+    Ok(response)
 }
 
 fn valid_diagnostic_code(code: &str) -> bool {
     matches!(
         code,
         "platform_unsupported"
+            | "state_in_use"
+            | "session_not_found"
+            | "session_incompatible"
+            | "session_adapter_mismatch"
+            | "session_ref_invalid"
+            | "session_storage_required"
+            | "session_resume_unsupported"
+            | "runtime_busy"
             | "cleanup_unconfirmed"
             | "invalid_request"
             | "interface_unsupported"
@@ -529,8 +683,12 @@ fn valid_diagnostic_code(code: &str) -> bool {
             | "start_failed"
             | "start_uncertain"
             | "runtime_id_conflict"
+            | "status_failed"
+            | "result_failed"
+            | "invocation_timeout"
             | "stop_failed"
             | "invoke_failed"
+            | "timeout"
             | "host_stopping"
             | "runtime_unavailable"
             | "runtime_exists"
@@ -555,24 +713,107 @@ fn valid_diagnostic_code(code: &str) -> bool {
     )
 }
 
+fn default_response_limit_bytes() -> usize {
+    4 * 1024 * 1024
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+struct ArtifactLimits {
+    max_response_bytes: u32,
+    max_artifact_bytes: u32,
+    max_artifact_files: u32,
+    max_artifact_file_bytes: u32,
+}
+impl Default for ArtifactLimits {
+    fn default() -> Self {
+        Self {
+            max_response_bytes: 4 * 1024 * 1024,
+            max_artifact_bytes: 2 * 1024 * 1024,
+            max_artifact_files: 16,
+            max_artifact_file_bytes: 1024 * 1024,
+        }
+    }
+}
+impl ArtifactLimits {
+    fn transport_bytes(self) -> usize {
+        (self.max_artifact_bytes as usize)
+            .saturating_mul(8)
+            .saturating_add((self.max_response_bytes as usize).saturating_mul(6))
+            .saturating_add(1024 * 1024)
+    }
+}
+#[derive(Deserialize)]
+struct ArtifactLimitFailure {
+    limit: String,
+    observed: usize,
+    asset: String,
+}
+fn artifact_limit_error(
+    limit: &str,
+    configured: usize,
+    observed: usize,
+    asset: &str,
+) -> ProviderError {
+    ProviderError::ArtifactLimit {
+        limit: limit.into(),
+        configured,
+        observed,
+        asset: asset.into(),
+    }
+}
+
+fn validated_artifact_limit_failure(
+    stdout: &[u8],
+    paths: &[String],
+    limits: ArtifactLimits,
+) -> Option<ProviderError> {
+    let error: ArtifactLimitFailure = serde_json::from_slice(stdout).ok()?;
+    let configured = match error.limit.as_str() {
+        "max_artifact_bytes" => limits.max_artifact_bytes,
+        "max_artifact_file_bytes" => limits.max_artifact_file_bytes,
+        "max_artifact_files" => limits.max_artifact_files,
+        _ => return None,
+    } as usize;
+    if !paths.contains(&error.asset) || error.asset.contains('\0') || error.observed <= configured {
+        return None;
+    }
+    Some(artifact_limit_error(
+        &error.limit,
+        configured,
+        error.observed,
+        &error.asset,
+    ))
+}
+
 async fn collect_artifacts<F: GatewayFactory>(
     environment: EnvironmentHandle,
     paths: Vec<String>,
+    limits: ArtifactLimits,
     factory: &F,
 ) -> Result<Value, ProviderError> {
-    if paths.len() > 16
-        || paths.iter().any(|path| {
-            path.is_empty()
-                || path.contains('\\')
-                || path.contains('\0')
-                || path
-                    .split('/')
-                    .any(|part| part.is_empty() || part == "." || part == "..")
-        })
-    {
+    if paths.iter().any(|path| {
+        path.is_empty()
+            || path.contains('\\')
+            || path.contains('\0')
+            || path
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+    }) {
         return Err(ProviderError::contract(
             "invalid_artifact_path",
             "declared artifact paths are invalid",
+        ));
+    }
+    if paths.len() > limits.max_artifact_files as usize {
+        return Err(artifact_limit_error(
+            "max_artifact_files",
+            limits.max_artifact_files as usize,
+            paths.len(),
+            paths
+                .last()
+                .map(String::as_str)
+                .unwrap_or("artifact manifest"),
         ));
     }
     let root = environment
@@ -599,12 +840,13 @@ async fn collect_artifacts<F: GatewayFactory>(
     )
     .await?;
     binding.verify(&sandbox)?;
-    let stdin = serde_json::to_vec(&json!({"root": root, "paths": paths})).map_err(|_| {
-        ProviderError::contract(
-            "invalid_artifact_path",
-            "artifact request could not be encoded",
-        )
-    })?;
+    let stdin = serde_json::to_vec(&json!({"root": root, "paths": paths, "limits": limits}))
+        .map_err(|_| {
+            ProviderError::contract(
+                "invalid_artifact_path",
+                "artifact request could not be encoded",
+            )
+        })?;
     let executed = bounded_gateway_call(
         "exec",
         Duration::from_secs(30),
@@ -619,21 +861,28 @@ async fn collect_artifacts<F: GatewayFactory>(
             ExecRequest {
                 workdir: None,
                 environment: HashMap::new(),
-                timeout: Duration::from_secs(30),
+                timeout: Some(Duration::from_secs(30)),
                 stdin: Some(stdin),
             },
         ),
     )
     .await?;
-    if executed.exit_code != 0
-        || executed.stdout.len().saturating_add(executed.stderr.len()) > MAX_EXEC_OUTPUT_BYTES
-    {
+    if executed.stdout.len().saturating_add(executed.stderr.len()) > limits.transport_bytes() {
+        return Err(ProviderError::contract(
+            "artifact_read_failed",
+            "artifact transfer exceeded its derived transport budget",
+        ));
+    }
+    if executed.exit_code != 0 {
+        if let Some(error) = validated_artifact_limit_failure(&executed.stdout, &paths, limits) {
+            return Err(error);
+        }
         return Err(ProviderError::contract(
             "artifact_read_failed",
             "declared artifacts could not be read as bounded regular files",
         ));
     }
-    let files = decode_artifact_response(&executed.stdout, &paths)?;
+    let files = decode_artifact_response_with_limits(&executed.stdout, &paths, limits)?;
     serde_json::to_value(files).map_err(|_| {
         ProviderError::contract(
             "artifact_read_failed",
@@ -642,9 +891,18 @@ async fn collect_artifacts<F: GatewayFactory>(
     })
 }
 
+#[cfg(test)]
 fn decode_artifact_response(
     stdout: &[u8],
     paths: &[String],
+) -> Result<Vec<CollectedArtifact>, ProviderError> {
+    decode_artifact_response_with_limits(stdout, paths, ArtifactLimits::default())
+}
+
+fn decode_artifact_response_with_limits(
+    stdout: &[u8],
+    paths: &[String],
+    limits: ArtifactLimits,
 ) -> Result<Vec<CollectedArtifact>, ProviderError> {
     let response: ArtifactResponse = serde_json::from_slice(stdout).map_err(|_| {
         ProviderError::contract(
@@ -664,24 +922,38 @@ fn decode_artifact_response(
     for (file, path) in response.files.into_iter().zip(paths) {
         compressed_total = compressed_total.saturating_add(file.content.len());
         uncompressed_total = uncompressed_total.saturating_add(file.uncompressed_size);
-        if file.path != path.as_str()
-            || file.content.len() > MAX_COMPRESSED_ARTIFACT_FILE_BYTES
-            || compressed_total > MAX_TOTAL_COMPRESSED_ARTIFACT_BYTES
-            || file.uncompressed_size > MAX_ARTIFACT_FILE_BYTES
-            || uncompressed_total > MAX_TOTAL_ARTIFACT_BYTES
-        {
+        if file.path != path.as_str() || compressed_total > limits.transport_bytes() {
             return Err(ProviderError::contract(
                 "artifact_read_failed",
                 "artifact reader failed correlation or size checks",
             ));
         }
-        let content = decompress_to_vec_zlib_with_limit(&file.content, MAX_ARTIFACT_FILE_BYTES)
-            .map_err(|_| {
-                ProviderError::contract(
-                    "artifact_read_failed",
-                    "artifact reader returned invalid compressed bytes",
-                )
-            })?;
+        if file.uncompressed_size > limits.max_artifact_file_bytes as usize {
+            return Err(artifact_limit_error(
+                "max_artifact_file_bytes",
+                limits.max_artifact_file_bytes as usize,
+                file.uncompressed_size,
+                path,
+            ));
+        }
+        if uncompressed_total > limits.max_artifact_bytes as usize {
+            return Err(artifact_limit_error(
+                "max_artifact_bytes",
+                limits.max_artifact_bytes as usize,
+                uncompressed_total,
+                path,
+            ));
+        }
+        let content = decompress_to_vec_zlib_with_limit(
+            &file.content,
+            limits.max_artifact_file_bytes as usize,
+        )
+        .map_err(|_| {
+            ProviderError::contract(
+                "artifact_read_failed",
+                "artifact reader returned invalid compressed bytes",
+            )
+        })?;
         if content.len() != file.uncompressed_size {
             return Err(ProviderError::contract(
                 "artifact_read_failed",
@@ -1066,6 +1338,17 @@ fn unconfirmed_cleanup_error(name: &str, sandbox_id: &str) -> ProviderError {
     )
 }
 
+async fn optional_gateway_call<T>(
+    operation: &str,
+    timeout: Option<Duration>,
+    call: impl Future<Output = Result<T, ProviderError>>,
+) -> Result<T, ProviderError> {
+    match timeout {
+        Some(timeout) => bounded_gateway_call(operation, timeout, call).await,
+        None => call.await,
+    }
+}
+
 async fn bounded_gateway_call<T>(
     operation: &str,
     timeout: Duration,
@@ -1164,7 +1447,7 @@ where
             ExecRequest {
                 workdir,
                 environment: env,
-                timeout: Duration::from_secs(timeout),
+                timeout: Some(Duration::from_secs(timeout)),
                 stdin,
             },
         ),
@@ -1316,11 +1599,15 @@ enum ProviderOperation {
     RuntimeCommand {
         environment: EnvironmentHandle,
         command: TaskCommand,
-        timeout_seconds: u64,
+        timeout_seconds: Option<u64>,
+        #[serde(default = "default_response_limit_bytes")]
+        response_limit_bytes: usize,
     },
     CollectArtifacts {
         environment: EnvironmentHandle,
         paths: Vec<String>,
+        #[serde(default)]
+        limits: ArtifactLimits,
     },
     Prepare {
         environment_id: String,
@@ -1366,11 +1653,22 @@ enum TaskCommand {
     Start {
         agent: String,
         config: Value,
+        #[serde(default)]
+        session_ref: Option<Value>,
     },
     Invoke {
         agent: String,
         runtime_id: String,
         request: Value,
+    },
+    Status {
+        agent: String,
+        runtime_id: String,
+    },
+    Result {
+        agent: String,
+        runtime_id: String,
+        request_id: String,
     },
     Stop {
         agent: String,
@@ -1389,6 +1687,7 @@ impl TaskCommand {
 
     fn arguments(self) -> Result<(&'static str, Vec<String>, Option<Value>), ProviderError> {
         let mut arguments = vec!["fabric-agent-ctl".to_string()];
+        let mut bundled_start = false;
         let (operation, agent, runtime_id, payload) = match self {
             Self::Check {
                 timeout_seconds,
@@ -1433,12 +1732,58 @@ impl TaskCommand {
                 }
                 return Ok(("check", arguments, None));
             }
-            Self::Start { agent, config } => ("start", agent, None, Some(config)),
+            Self::Start {
+                agent,
+                config,
+                session_ref,
+            } => {
+                if !config.is_object()
+                    || session_ref.as_ref().is_some_and(|value| !value.is_object())
+                {
+                    return Err(ProviderError::contract(
+                        "invalid_runtime_command",
+                        "SDK start payload is invalid",
+                    ));
+                }
+                let payload = if let Some(session_ref) = session_ref {
+                    bundled_start = true;
+                    json!({"config": config, "session_ref": session_ref})
+                } else {
+                    config
+                };
+                ("start", agent, None, Some(payload))
+            }
             Self::Invoke {
                 agent,
                 runtime_id,
                 request,
             } => ("invoke", agent, Some(runtime_id), Some(request)),
+            Self::Result {
+                agent,
+                runtime_id,
+                request_id,
+            } => {
+                if [agent.as_str(), runtime_id.as_str(), request_id.as_str()]
+                    .iter()
+                    .any(|value| value.trim().is_empty() || value.contains('\0'))
+                {
+                    return Err(ProviderError::contract(
+                        "invalid_runtime_command",
+                        "invalid result target",
+                    ));
+                }
+                arguments.extend([
+                    "result".into(),
+                    "--agent".into(),
+                    agent,
+                    "--runtime-id".into(),
+                    runtime_id,
+                    "--request-id".into(),
+                    request_id,
+                ]);
+                return Ok(("result", arguments, None));
+            }
+            Self::Status { agent, runtime_id } => ("status", agent, Some(runtime_id), None),
             Self::Stop { agent, runtime_id } => ("stop", agent, Some(runtime_id), None),
         };
         if agent.trim().is_empty()
@@ -1459,7 +1804,7 @@ impl TaskCommand {
         }
         if payload.is_some() {
             arguments.extend([
-                if operation == "start" {
+                if operation == "start" && !bundled_start {
                     "--config"
                 } else {
                     "--request"
@@ -1482,6 +1827,8 @@ struct TaskDiagnostic {
     code: String,
     stage: String,
     effects: String,
+    #[serde(default)]
+    details: Map<String, Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1976,7 +2323,7 @@ impl ProviderSandboxPhase {
 struct ExecRequest {
     workdir: Option<String>,
     environment: HashMap<String, String>,
-    timeout: Duration,
+    timeout: Option<Duration>,
     stdin: Option<Vec<u8>>,
 }
 
@@ -2244,7 +2591,7 @@ impl Gateway for SdkGateway {
         let options = ExecOptions {
             workdir: request.workdir,
             environment: request.environment,
-            timeout: Some(request.timeout),
+            timeout: request.timeout,
             stdin: request.stdin,
             no_login_shell: true,
         };
@@ -2400,6 +2747,59 @@ mod tests {
     use miniz_oxide::deflate::compress_to_vec_zlib;
 
     #[test]
+    fn session_selection_reaches_the_guest_without_command_line_values() {
+        let selector = json!({"schema_version": "fabric.session_ref/v1alpha1", "adapter_id": "nvidia.fabric.hermes", "session_id": "private-native-id"});
+        let config = json!({"metadata": {"name": "researcher"}});
+        let command: TaskCommand = serde_json::from_value(json!({"operation": "start", "agent": "researcher", "config": config, "session_ref": selector})).expect("explicit session start");
+        let (operation, arguments, payload) = command.arguments().unwrap();
+        assert_eq!(operation, "start");
+        assert_eq!(
+            arguments,
+            [
+                "fabric-agent-ctl",
+                "start",
+                "--agent",
+                "researcher",
+                "--request",
+                "-"
+            ]
+        );
+        assert_eq!(
+            payload,
+            Some(json!({"config": config, "session_ref": selector}))
+        );
+    }
+
+    #[test]
+    fn retained_state_rejections_preserve_their_known_effects() {
+        for code in [
+            "state_in_use",
+            "session_not_found",
+            "session_incompatible",
+            "session_adapter_mismatch",
+            "session_ref_invalid",
+            "session_storage_required",
+            "session_resume_unsupported",
+            "runtime_busy",
+        ] {
+            let operation = if code == "runtime_busy" {
+                "stop"
+            } else {
+                "start"
+            };
+            let response = json!({"operation": operation, "status": "failed", "changed": false, "result": null, "error": {"code": code, "stage": operation, "effects": "none", "message": "PRIVATE"}});
+            let decoded =
+                decode_sdk_command_response(operation, 1, &serde_json::to_vec(&response).unwrap())
+                    .expect("normalized task rejection");
+            assert_eq!(
+                decoded,
+                json!({"status": "rejected", "error": {"code": code, "stage": operation, "effects": "none"}})
+            );
+            assert!(!decoded.to_string().contains("PRIVATE"));
+        }
+    }
+
+    #[test]
     fn server_check_maps_to_the_named_health_command() {
         let command: TaskCommand = serde_json::from_value(json!({
             "operation": "check", "timeout_seconds": 0.25
@@ -2435,6 +2835,28 @@ mod tests {
                 .any(|pair| pair == ["--runtime-id", "runtime-1"])
         );
         assert_eq!(arguments.last().unwrap(), "--ready");
+    }
+
+    #[test]
+    fn cleanup_health_evidence_survives_the_provider_decoder() {
+        for (code, state, activity) in [
+            ("runtime_busy", "unknown", "stopping"),
+            ("cleanup_unconfirmed", "failed", "unknown"),
+        ] {
+            let report = json!({
+                "schema_version": "fabric.check/v1alpha1", "scope": "runtime",
+                "runtime_id": "runtime-1", "requested_level": "live",
+                "outcome": "unknown", "reason_code": code,
+                "completed_at": "2026-11-12T12:00:00Z", "elapsed_ms": 1,
+                "server": null, "runtime": {"state": state, "activity": activity}, "checks": []
+            });
+            let response = json!({"operation": "check", "status": "failed", "changed": false,
+                "result": report, "error": {"code": code, "stage": "check", "effects": "none", "message": "PRIVATE"}});
+            let decoded =
+                decode_sdk_command_response("check", 1, response.to_string().as_bytes()).unwrap();
+            assert_eq!(decoded, json!({"status": "returned", "value": report}));
+            assert!(!decoded.to_string().contains("PRIVATE"));
+        }
     }
 
     #[test]
@@ -2491,6 +2913,107 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn artifact_limit_observations_cross_the_provider_boundary_as_structured_data() {
+        let limits = ArtifactLimits::default();
+        for asset in [
+            "screenshot.png".to_string(),
+            "line\nname.png".to_string(),
+            "dir/".repeat(1100) + "file.png",
+            "undeclared.png".to_string(),
+        ] {
+            let factory = MockFactory {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                ready_id: "sandbox-id-1",
+                deletion: None,
+                execution: Some((
+                    1,
+                    serde_json::to_vec(
+                        &json!({"limit": "max_artifact_file_bytes", "configured": 1,
+                    "observed": limits.max_artifact_file_bytes + 1, "asset": asset}),
+                    )
+                    .unwrap(),
+                    Vec::new(),
+                )),
+            };
+            let outcome = handle_operation(
+                ProviderOperation::CollectArtifacts {
+                    environment: environment_handle_fixture(),
+                    paths: if asset == "undeclared.png" {
+                        vec!["screenshot.png".into()]
+                    } else {
+                        vec![asset.clone()]
+                    },
+                    limits,
+                },
+                &factory,
+            )
+            .await;
+            if asset != "undeclared.png" {
+                assert_eq!(
+                    outcome.unwrap(),
+                    json!({"limit": "max_artifact_file_bytes", "configured": limits.max_artifact_file_bytes,
+                    "observed": limits.max_artifact_file_bytes + 1, "asset": asset})
+                );
+            } else {
+                assert_eq!(outcome.unwrap_err().code(), "artifact_read_failed");
+            }
+        }
+    }
+
+    #[test]
+    fn sandbox_limit_diagnostics_use_host_values_and_declared_assets() {
+        let paths = vec!["screenshot.png".to_string()];
+        let limits = ArtifactLimits::default();
+        let valid = json!({"limit": "max_artifact_file_bytes", "configured": 1,
+            "observed": limits.max_artifact_file_bytes + 1, "asset": paths[0]});
+        let error =
+            validated_artifact_limit_failure(&serde_json::to_vec(&valid).unwrap(), &paths, limits)
+                .unwrap();
+        match error {
+            ProviderError::ArtifactLimit {
+                configured,
+                observed,
+                asset,
+                ..
+            } => {
+                assert_eq!(configured, limits.max_artifact_file_bytes as usize);
+                assert_eq!(observed, configured + 1);
+                assert_eq!(asset, paths[0]);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        let nul_asset = "screenshot\0.png".to_string();
+        let mut invalid = valid.clone();
+        invalid["asset"] = json!(nul_asset);
+        assert!(
+            validated_artifact_limit_failure(
+                &serde_json::to_vec(&invalid).unwrap(),
+                &[nul_asset],
+                limits
+            )
+            .is_none()
+        );
+        for (field, value) in [
+            ("asset", json!("other.png")),
+            ("asset", json!("screenshot.png\nPRIVATE")),
+            ("asset", json!("x".repeat(8192))),
+            ("limit", json!("unknown")),
+            ("observed", json!(0)),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = value;
+            assert!(
+                validated_artifact_limit_failure(
+                    &serde_json::to_vec(&invalid).unwrap(),
+                    &paths,
+                    limits
+                )
+                .is_none()
+            );
+        }
+    }
+
     #[test]
     fn artifact_response_expands_large_relay_file_with_a_bound() {
         let content = vec![b'x'; 687_836];
@@ -2515,7 +3038,9 @@ mod tests {
         }]}))
         .expect("oversized response");
         let error = decode_artifact_response(&response, &paths).expect_err("reject expansion");
-        assert_eq!(error.code(), "artifact_read_failed");
+        assert_eq!(error.code(), "response_limit_exceeded");
+        assert!(error.to_string().contains("max_artifact_file_bytes"));
+        assert!(error.to_string().contains(&paths[0]));
     }
 
     #[tokio::test]
@@ -2693,6 +3218,33 @@ mod tests {
         .expect("valid settings");
 
         assert_eq!(settings.policy.expect("policy").version, 1);
+    }
+
+    #[test]
+    fn response_limits_do_not_change_existing_profile_path_validation() {
+        for path in [
+            "/sandbox/with\nnewline".to_string(),
+            format!("/sandbox/{}", "a".repeat(4096)),
+        ] {
+            let mut environment = environment_plan_fixture();
+            environment.workspace = Some(path.clone());
+            environment.artifacts = Some(path);
+            validate_profile(&environment, "fabric_owned").expect("unchanged profile validation");
+        }
+    }
+
+    #[test]
+    fn artifact_transport_budget_saturates_instead_of_wrapping() {
+        let limits = ArtifactLimits {
+            max_response_bytes: u32::MAX,
+            max_artifact_bytes: u32::MAX,
+            ..Default::default()
+        };
+        let expected = u128::from(u32::MAX) * 14 + 1024 * 1024;
+        assert_eq!(
+            limits.transport_bytes(),
+            expected.min(usize::MAX as u128) as usize
+        );
     }
 
     #[test]
@@ -3331,6 +3883,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_command_forwards_long_and_unlimited_exec_deadlines() {
+        for timeout in [Some(900), None] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let factory = MockFactory {
+                calls: Arc::clone(&calls),
+                ready_id: "sandbox-id-1",
+                deletion: None,
+                execution: Some((
+                    0,
+                    serde_json::to_vec(&json!({
+                        "operation": "invoke", "status": "succeeded", "changed": null,
+                        "result": {}, "error": null
+                    }))
+                    .unwrap(),
+                    Vec::new(),
+                )),
+            };
+            runtime_command(
+                environment_handle_fixture(),
+                TaskCommand::Invoke {
+                    agent: "echo".into(),
+                    runtime_id: "runtime-task".into(),
+                    request: json!({}),
+                },
+                timeout,
+                &factory,
+            )
+            .await
+            .expect("valid timeout");
+            let expected = format!(":{}", timeout.unwrap_or(0));
+            assert!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|call| call.starts_with("exec:") && call.ends_with(&expected))
+            );
+        }
+        for timeout in [Some(0), None] {
+            let command = TaskCommand::Stop {
+                agent: "echo".into(),
+                runtime_id: "runtime-task".into(),
+            };
+            let error = runtime_command(
+                environment_handle_fixture(),
+                command,
+                timeout,
+                &NeverConnect,
+            )
+            .await
+            .expect_err("invalid timeout");
+            assert_eq!(error.code(), "invalid_runtime_command");
+        }
+    }
+
+    #[tokio::test]
+    async fn task_timeout_forwards_only_bounded_deadline_details() {
+        for stderr in [false, true] {
+            let details = json!({"owner": "adapter", "timeout_seconds": 0.25,
+                "deadline_millis": 12345, "cause_code": "kiro_prompt_timeout",
+                "native_code": "acp_prompt_timeout"});
+            let mut diagnostic = json!({"operation": "invoke", "status": "failed",
+                "changed": null, "result": null, "error": {"code": "timeout",
+                "stage": "invoke", "effects": "unknown", "message": "PRIVATE", "details": details}});
+            diagnostic["error"]["details"]["private"] = json!("PRIVATE");
+            let bytes = serde_json::to_vec(&diagnostic).unwrap();
+            let factory = MockFactory {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                ready_id: "sandbox-id-1",
+                deletion: None,
+                execution: Some(if stderr {
+                    (1, Vec::new(), bytes)
+                } else {
+                    (1, bytes, Vec::new())
+                }),
+            };
+            let output = runtime_command(
+                environment_handle_fixture(),
+                TaskCommand::Invoke {
+                    agent: "echo".into(),
+                    runtime_id: "runtime-task".into(),
+                    request: json!({}),
+                },
+                Some(30),
+                &factory,
+            )
+            .await
+            .unwrap();
+            assert_eq!(output["error"]["code"], "timeout");
+            assert_eq!(output["error"]["details"], details);
+            assert!(!output.to_string().contains("PRIVATE"));
+        }
+    }
+
+    #[tokio::test]
     async fn task_rejection_keeps_unknown_effects_and_excludes_diagnostic_values() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let diagnostic = json!({"operation": "start", "status": "failed", "error": {"code": "start_failed", "stage": "start", "effects": "unknown", "message": "PRIVATE"}});
@@ -3347,6 +3994,7 @@ mod tests {
         let output = runtime_command(
             environment_handle_fixture(),
             TaskCommand::Start {
+                session_ref: None,
                 agent: "echo".to_string(),
                 config: json!({}),
             },
@@ -3379,6 +4027,7 @@ mod tests {
         let output = runtime_command(
             environment_handle_fixture(),
             TaskCommand::Start {
+                session_ref: None,
                 agent: "echo".to_string(),
                 config: json!({}),
             },
@@ -3584,7 +4233,7 @@ mod tests {
                 "exec:{}:{name}:{}:{}",
                 workspace.unwrap_or("default"),
                 command.join(" "),
-                request.timeout.as_secs()
+                request.timeout.map_or(0, |timeout| timeout.as_secs())
             ));
             if let Some((exit_code, stdout, stderr)) = &self.execution {
                 return Ok(ExecResponse {
@@ -3702,6 +4351,99 @@ mod tests {
                 .expect("fixture policy"),
             ),
         }
+    }
+    #[test]
+    fn result_command_is_a_read_with_request_identity() {
+        let command: TaskCommand = serde_json::from_value(json!({"operation": "result", "agent": "researcher", "runtime_id": "runtime-1", "request_id": "request-1"})).unwrap();
+        let (operation, arguments, payload) = command.arguments().unwrap();
+        assert_eq!(operation, "result");
+        assert_eq!(
+            arguments,
+            vec![
+                "fabric-agent-ctl",
+                "result",
+                "--agent",
+                "researcher",
+                "--runtime-id",
+                "runtime-1",
+                "--request-id",
+                "request-1"
+            ]
+        );
+        assert!(payload.is_none());
+        let response = json!({"operation": "result", "status": "succeeded", "changed": false, "result": null, "error": null});
+        assert_eq!(
+            decode_sdk_command_response("result", 0, response.to_string().as_bytes()).unwrap(),
+            json!({"status": "returned", "value": null})
+        );
+        let duplicate = br#"{"operation":"result","status":"succeeded","changed":false,"result":null,"result":{},"error":null}"#;
+        assert!(decode_sdk_command_response("result", 0, duplicate).is_err());
+    }
+
+    #[test]
+    fn result_and_timeout_diagnostics_keep_their_specific_codes() {
+        for (operation, code, stage, effects) in [
+            ("result", "result_failed", "result", "none"),
+            ("invoke", "invocation_timeout", "transport", "unknown"),
+        ] {
+            let response = json!({"operation": operation, "status": "failed", "changed": if operation == "result" { json!(false) } else { Value::Null }, "result": null,
+                "error": {"code": code, "stage": stage, "effects": effects, "message": "TEST_ONLY_PRIVATE"}});
+            let decoded =
+                decode_sdk_command_response(operation, 1, response.to_string().as_bytes()).unwrap();
+            assert_eq!(
+                decoded,
+                json!({"status": "rejected", "error": {"code": code, "stage": stage, "effects": effects}})
+            );
+            assert!(!decoded.to_string().contains("TEST_ONLY_PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn status_command_names_the_agent_and_runtime_without_payload() {
+        let command: TaskCommand = serde_json::from_value(json!({
+            "operation": "status", "agent": "researcher", "runtime_id": "runtime-1"
+        }))
+        .expect("status command");
+        let (operation, arguments, payload) = command.arguments().expect("status arguments");
+        assert_eq!(operation, "status");
+        assert_eq!(
+            arguments,
+            [
+                "fabric-agent-ctl",
+                "status",
+                "--agent",
+                "researcher",
+                "--runtime-id",
+                "runtime-1"
+            ]
+        );
+        assert!(payload.is_none());
+    }
+
+    #[test]
+    fn status_response_rejects_duplicate_fields_before_normalizing_json() {
+        let response = br#"{"operation":"status","status":"succeeded","changed":false,"result":{"runtime_id":"wrong","runtime_id":"runtime-1","agent_name":"demo","status":"stopped","handle":null,"server_state":"stopped"},"error":null}"#;
+        assert!(decode_sdk_command_response("status", 0, response).is_err());
+    }
+
+    #[test]
+    fn status_responses_never_report_lifecycle_effects() {
+        let mut response = json!({"operation": "status", "status": "succeeded",
+            "changed": false, "result": {"runtime_id": "runtime-1", "agent_name": "researcher",
+            "status": "stopped", "handle": null, "server_state": "stopped"}, "error": null});
+        assert!(decode_sdk_command_response("status", 0, response.to_string().as_bytes()).is_ok());
+        response["changed"] = json!(true);
+        assert!(decode_sdk_command_response("status", 0, response.to_string().as_bytes()).is_err());
+        response["changed"] = Value::Null;
+        assert!(decode_sdk_command_response("status", 0, response.to_string().as_bytes()).is_err());
+        response["changed"] = json!(false);
+        response["status"] = json!("failed");
+        response["result"] = Value::Null;
+        response["error"] = json!({"code": "runtime_unavailable", "stage": "status",
+            "message": "PRIVATE", "effects": "none"});
+        assert!(decode_sdk_command_response("status", 1, response.to_string().as_bytes()).is_ok());
+        response["error"]["effects"] = json!("unknown");
+        assert!(decode_sdk_command_response("status", 1, response.to_string().as_bytes()).is_err());
     }
 }
 

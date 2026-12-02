@@ -342,6 +342,9 @@ pub struct AdapterDescriptor {
     /// JSON Schema for adapter-owned `harness.settings`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_schema: Option<serde_json::Map<String, Value>>,
+    /// JSON Schema for static cross-field constraints on the serialized `FabricConfig`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_schema: Option<serde_json::Map<String, Value>>,
     /// JSON Schema applied to every normalized `FabricConfig.models` entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_schema: Option<serde_json::Map<String, Value>>,
@@ -358,6 +361,10 @@ pub struct AdapterDescriptor {
     /// NeMo Fabric config areas this adapter consumes or generates.
     #[serde(default)]
     pub config: AdapterConfigSupport,
+    /// Structured skill capabilities. `None` means only `skills.paths` (when
+    /// `config.accepts` includes `skills`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<AdapterSkillsSupport>,
     /// Telemetry support declared by this adapter.
     #[serde(default)]
     pub telemetry: AdapterTelemetrySupport,
@@ -847,6 +854,352 @@ impl AdapterConfigSupport {
     }
 }
 
+/// Structured skill capabilities implemented by an adapter.
+///
+/// Each sub-block is optional; an omitted block means the adapter does not
+/// implement that capability; `null` reads as omitted. A non-null `duplicates`
+/// requires a non-null `directory_loading`. The adapter must also accept the
+/// `skills` config field in `config.accepts`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("not" = {
+    "required": ["duplicates"],
+    "properties": {
+        "duplicates": {"type": "object"},
+        "directory_loading": {"type": "null"}
+    }
+}))]
+pub struct AdapterSkillsSupport {
+    /// Structured `skills.directories` loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_loading: Option<SkillDirectoryLoadingSupport>,
+    /// Bundled-skill selection through `skills.bundled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled: Option<BundledSkillsSupport>,
+    /// Duplicate-name policies for `skills.duplicates`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicates: Option<SkillDuplicatesSupport>,
+    /// Additive skill capability fields.
+    #[serde(default, flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+/// How an adapter loads `skills.directories` entries. Every field is required.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillDirectoryLoadingSupport {
+    /// Entry kinds the adapter implements. Non-empty and unique.
+    #[serde(deserialize_with = "deserialize_supported_skill_entries")]
+    #[schemars(length(min = 1), extend("uniqueItems" = true))]
+    pub supported_entries: Vec<SkillDirectoryKind>,
+    /// File that marks a skill folder. Must be `SKILL.md`.
+    #[serde(deserialize_with = "deserialize_skill_file")]
+    #[schemars(extend("const" = SKILL_FILE))]
+    pub skill_file: String,
+    /// How the adapter discovers skills inside a `folder` entry.
+    pub discovery: SkillDiscoverySupport,
+    /// How the adapter parses each candidate's `SKILL.md`.
+    pub parsing: SkillParsingSupport,
+    /// Additive directory-loading fields.
+    #[serde(default, flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+/// File that marks a skill folder.
+pub const SKILL_FILE: &str = "SKILL.md";
+
+fn deserialize_supported_skill_entries<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<SkillDirectoryKind>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let entries = Vec::<SkillDirectoryKind>::deserialize(deserializer)?;
+    if entries.is_empty() {
+        return Err(D::Error::custom(
+            "skills.directory_loading.supported_entries must contain at least one entry kind",
+        ));
+    }
+    if has_duplicates(&entries) {
+        return Err(D::Error::custom(
+            "skills.directory_loading.supported_entries must not contain duplicate entry kinds",
+        ));
+    }
+    Ok(entries)
+}
+
+fn deserialize_skill_file<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let skill_file = String::deserialize(deserializer)?;
+    if skill_file != SKILL_FILE {
+        return Err(D::Error::custom(format!(
+            "skills.directory_loading.skill_file must be `{SKILL_FILE}`, found `{skill_file}`"
+        )));
+    }
+    Ok(skill_file)
+}
+
+fn has_duplicates<T: PartialEq>(items: &[T]) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .any(|(index, item)| items[..index].contains(item))
+}
+
+/// How an adapter traverses a `folder` entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillDiscoverySupport {
+    /// Whether only immediate children or the whole tree is searched.
+    pub traversal: SkillTraversal,
+    /// Whether discovery continues below a discovered skill folder.
+    pub nested_skills: NestedSkills,
+    /// Depth bound for discovery. Required: there is no implicit unlimited default.
+    pub depth_limit: SkillDepthLimit,
+    /// Additive discovery fields.
+    #[serde(default, flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+/// Folder traversal used for skill discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillTraversal {
+    /// Search only the folder's immediate children.
+    ImmediateChildren,
+    /// Search the folder recursively.
+    Recursive,
+}
+
+/// Discovery behavior below a discovered skill folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NestedSkills {
+    /// Further skills below a discovered skill folder are discovered too.
+    Include,
+    /// Discovery stops at a skill folder.
+    StopAtSkill,
+}
+
+/// Depth bound for skill discovery. The supplied folder is depth zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SkillDepthLimit {
+    /// One numeric bound; immediate children are depth one.
+    Fixed {
+        /// Maximum discovery depth, at least one.
+        #[schemars(range(min = 1))]
+        levels: u32,
+    },
+    /// No explicit depth cap; exclusions and other constraints still apply.
+    NoFixedLimit,
+    /// Context-dependent bounds documented and implemented by the adapter.
+    AdapterDefined,
+}
+
+/// Wire form of [`SkillDepthLimit`]. The public impl first requires an object,
+/// since serde would otherwise accept a bare `"no_fixed_limit"` string, and the
+/// empty struct variants make serde reject extra keys such as `levels`.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SkillDepthLimitWire {
+    Fixed {
+        #[serde(deserialize_with = "deserialize_depth_levels")]
+        levels: u32,
+    },
+    NoFixedLimit {},
+    AdapterDefined {},
+}
+
+impl<'de> Deserialize<'de> for SkillDepthLimit {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        if !value.is_object() {
+            return Err(D::Error::custom(
+                "skills.directory_loading.discovery.depth_limit must be an object with a `kind`",
+            ));
+        }
+        Ok(
+            match serde_json::from_value(value).map_err(D::Error::custom)? {
+                SkillDepthLimitWire::Fixed { levels } => Self::Fixed { levels },
+                SkillDepthLimitWire::NoFixedLimit {} => Self::NoFixedLimit,
+                SkillDepthLimitWire::AdapterDefined {} => Self::AdapterDefined,
+            },
+        )
+    }
+}
+
+fn deserialize_depth_levels<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let levels = u32::deserialize(deserializer)?;
+    if levels == 0 {
+        return Err(D::Error::custom(
+            "skills.directory_loading.discovery.depth_limit.levels must be at least 1",
+        ));
+    }
+    Ok(levels)
+}
+
+/// How an adapter parses each candidate skill's `SKILL.md`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillParsingSupport {
+    /// Front-matter fields the loading path requires. May be empty; unique.
+    #[serde(deserialize_with = "deserialize_required_frontmatter_fields")]
+    #[schemars(inner(length(min = 1), regex(pattern = r"\S")), extend("uniqueItems" = true))]
+    pub required_frontmatter_fields: Vec<String>,
+    /// Whether a missing name falls back to the skill folder name.
+    pub name_fallback: SkillNameFallback,
+    /// How front-matter parse errors are handled.
+    pub frontmatter_errors: SkillFrontmatterErrors,
+    /// Additive parsing fields.
+    #[serde(default, flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+fn deserialize_required_frontmatter_fields<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let fields = Vec::<String>::deserialize(deserializer)?;
+    if fields.iter().any(|field| field.trim().is_empty()) {
+        return Err(D::Error::custom(
+            "skills.directory_loading.parsing.required_frontmatter_fields entries must be non-empty strings",
+        ));
+    }
+    if has_duplicates(&fields) {
+        return Err(D::Error::custom(
+            "skills.directory_loading.parsing.required_frontmatter_fields must not contain duplicates",
+        ));
+    }
+    Ok(fields)
+}
+
+/// Name used when a skill's front matter has no `name`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillNameFallback {
+    /// The skill folder name.
+    DirectoryName,
+    /// No fallback.
+    None,
+}
+
+/// Handling of front-matter parse errors in a candidate skill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillFrontmatterErrors {
+    /// Recover simple `key: value` lines.
+    RecoverKeyValue,
+    /// A parser-reported failure rejects that candidate.
+    Reject,
+    /// Documented and implemented by the adapter.
+    AdapterDefined,
+}
+
+/// Bundled-skill operations implemented by an adapter. Every field is required.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BundledSkillsSupport {
+    /// What loads when `skills.bundled` is omitted.
+    pub default: BundledSkillsDefault,
+    /// Whether `BundledSkills()` (enabled, no lists) is implemented.
+    pub supports_enable: bool,
+    /// Whether `enabled: false` is implemented.
+    pub supports_disable: bool,
+    /// Whether `include` (including `[]`) is implemented.
+    pub supports_include: bool,
+    /// Whether `exclude` (including `[]`) is implemented.
+    pub supports_exclude: bool,
+    /// Additive bundled-skill fields.
+    #[serde(default, flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+/// What loads when `skills.bundled` is omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BundledSkillsDefault {
+    /// Bundled skills load by default.
+    Enabled,
+    /// Bundled skills do not load by default.
+    Disabled,
+    /// The harness ships no bundled skills.
+    None,
+}
+
+/// Duplicate-name policies implemented by an adapter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillDuplicatesSupport {
+    /// Policies accepted in `skills.duplicates`. Non-empty and unique.
+    #[serde(deserialize_with = "deserialize_supported_duplicate_policies")]
+    #[schemars(length(min = 1), extend("uniqueItems" = true))]
+    pub supported_policies: Vec<SkillDuplicatePolicy>,
+    /// Short description of the harness's own handling when `duplicates` is omitted.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_duplicates_native",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(length(min = 1), regex(pattern = r"\S"))]
+    pub native: Option<String>,
+    /// Whether skill names are compared by front matter or by folder name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_source: Option<SkillNameSource>,
+    /// Additive duplicate-handling fields.
+    #[serde(default, flatten)]
+    pub extensions: BTreeMap<String, Value>,
+}
+
+fn deserialize_duplicates_native<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let native = Option::<String>::deserialize(deserializer)?;
+    if native.as_deref().is_some_and(|text| text.trim().is_empty()) {
+        return Err(D::Error::custom(
+            "skills.duplicates.native must be a non-empty string",
+        ));
+    }
+    Ok(native)
+}
+
+fn deserialize_supported_duplicate_policies<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<SkillDuplicatePolicy>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let policies = Vec::<SkillDuplicatePolicy>::deserialize(deserializer)?;
+    if policies.is_empty() {
+        return Err(D::Error::custom(
+            "skills.duplicates.supported_policies must contain at least one policy",
+        ));
+    }
+    if has_duplicates(&policies) {
+        return Err(D::Error::custom(
+            "skills.duplicates.supported_policies must not contain duplicate policies",
+        ));
+    }
+    Ok(policies)
+}
+
+/// Source of the name compared for duplicate detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillNameSource {
+    /// The front-matter `name`.
+    Frontmatter,
+    /// The skill folder name.
+    Directory,
+}
+
 /// Adapter-translated normalized NVIDIA NeMo Fabric configuration fields.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
@@ -873,6 +1226,9 @@ pub enum AdapterConfigField {
     /// Per-invocation harness turn limit.
     #[serde(rename = "runtime.max_turns")]
     MaxTurns,
+    /// Agent-named state folder kept across runtimes.
+    #[serde(rename = "runtime.keep_state")]
+    KeepState,
     /// Adapter-native tool names to expose.
     #[serde(rename = "tools.enabled")]
     EnabledTools,
@@ -1059,13 +1415,68 @@ pub struct RuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("exclusiveMinimum" = 0.0))]
     pub timeout_seconds: Option<f64>,
+    /// Response and declared-artifact budgets enforced by the SDK.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_limits: Option<ResponseLimits>,
     /// Maximum number of harness turns within one invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = u32::MAX))]
     pub max_turns: Option<u32>,
+    /// Keep the adapter's native state in a folder named after the agent, so
+    /// every runtime of the agent uses the same folder. Requires an artifact
+    /// directory and an adapter that accepts `runtime.keep_state`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_state: bool,
     /// Additive normalized runtime fields.
     #[serde(default, flatten)]
     pub extensions: BTreeMap<String, Value>,
+}
+
+/// Inclusive budgets for a buffered invocation result and declared artifact files.
+/// Omitted fields retain the default budget. These limits are owned by the SDK,
+/// independently of the harness and execution environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResponseLimits {
+    /// Maximum compact UTF-8 JSON bytes in the normalized RunResult.
+    #[schemars(range(min = 1))]
+    pub max_response_bytes: u32,
+    /// Maximum aggregate uncompressed bytes in unique declared artifact files.
+    #[schemars(range(min = 1))]
+    pub max_artifact_bytes: u32,
+    /// Maximum number of unique declared artifact files.
+    #[schemars(range(min = 1))]
+    pub max_artifact_files: u32,
+    /// Maximum uncompressed bytes in one declared artifact file.
+    #[schemars(range(min = 1))]
+    pub max_artifact_file_bytes: u32,
+}
+
+impl Default for ResponseLimits {
+    fn default() -> Self {
+        Self {
+            max_response_bytes: 4 * 1024 * 1024,
+            max_artifact_bytes: 2 * 1024 * 1024,
+            max_artifact_files: 16,
+            max_artifact_file_bytes: 1024 * 1024,
+        }
+    }
+}
+
+impl ResponseLimits {
+    // Transport envelopes and compression are implementation details, not extra
+    // user budgets. Allow JSON escaping/decimal byte arrays plus bounded metadata.
+    pub(crate) fn response_transport_bytes(&self) -> usize {
+        (self.max_response_bytes as usize)
+            .saturating_mul(6)
+            .saturating_add(1024 * 1024)
+    }
+
+    pub(crate) fn artifact_transport_bytes(&self) -> usize {
+        (self.max_artifact_bytes as usize)
+            .saturating_mul(8)
+            .saturating_add(self.response_transport_bytes())
+    }
 }
 
 fn default_input_schema() -> String {
@@ -1143,14 +1554,282 @@ fn default_environment_ownership() -> EnvironmentOwnership {
 }
 
 /// Skill capability configuration.
+///
+/// A non-null `directories` requires an empty `paths`, and a non-null
+/// `duplicates` requires a non-null `directories`; `null` reads as omitted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[schemars(extend("not" = {"anyOf": [
+    {
+        "required": ["directories", "paths"],
+        "properties": {"directories": {"type": "array"}, "paths": {"minItems": 1}}
+    },
+    {
+        "required": ["duplicates"],
+        "properties": {"duplicates": {"type": "string"}, "directories": {"type": "null"}}
+    }
+]}))]
 pub struct SkillConfig {
     /// Skill paths resolved relative to the config base directory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<PathBuf>,
+    /// Structured external-skill entries, resolved relative to the config base
+    /// directory. Each entry names one skill folder (`skill`) or a folder of
+    /// skills (`folder`). Supply only when `paths` is empty; an empty list loads
+    /// no external skills. `None` means not set.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_config_skill_directories"
+    )]
+    pub directories: Option<Vec<SkillDirectory>>,
+    /// Bundled-skill selection. `None` preserves the harness default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled: Option<BundledSkills>,
+    /// Policy for two `directories` entries that provide skills with the same
+    /// name. Requires `directories`. `None` preserves native handling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicates: Option<SkillDuplicatePolicy>,
     /// Additive skill fields.
     #[serde(default, flatten)]
     pub extensions: BTreeMap<String, Value>,
+}
+
+/// Kind of one structured external-skill entry.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillDirectoryKind {
+    /// One skill's folder, which contains `SKILL.md`.
+    Skill,
+    /// A folder whose skills the adapter discovers.
+    Folder,
+}
+
+impl SkillDirectoryKind {
+    /// Stable wire name for this entry kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::Folder => "folder",
+        }
+    }
+}
+
+/// One structured external-skill entry: exactly one of `{"skill": path}` or
+/// `{"folder": path}`. The other key may be present only as `null`, which
+/// reads as absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(transform = allow_null_skill_directory_key)]
+pub enum SkillDirectory {
+    /// One skill's folder; it must contain `SKILL.md`.
+    Skill(#[schemars(length(min = 1), regex(pattern = r"\S"))] PathBuf),
+    /// A folder of skills discovered by the selected adapter.
+    Folder(#[schemars(length(min = 1), regex(pattern = r"\S"))] PathBuf),
+}
+
+impl SkillDirectory {
+    /// Entry kind.
+    pub fn kind(&self) -> SkillDirectoryKind {
+        match self {
+            Self::Skill(_) => SkillDirectoryKind::Skill,
+            Self::Folder(_) => SkillDirectoryKind::Folder,
+        }
+    }
+
+    /// Configured path.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Skill(path) | Self::Folder(path) => path,
+        }
+    }
+
+    fn with_path(&self, path: PathBuf) -> Self {
+        match self {
+            Self::Skill(_) => Self::Skill(path),
+            Self::Folder(_) => Self::Folder(path),
+        }
+    }
+
+    /// Parse one entry, reporting failures relative to `field`.
+    fn from_value(field: &str, value: Value) -> std::result::Result<Self, String> {
+        let Value::Object(mut entry) = value else {
+            return Err(format!(
+                "{field}: must be an object with exactly one of `skill` or `folder`"
+            ));
+        };
+        if let Some(unknown) = entry
+            .keys()
+            .find(|key| !matches!(key.as_str(), "skill" | "folder"))
+        {
+            return Err(format!(
+                "{field}: unknown key `{unknown}`; expected exactly one of `skill` or `folder`"
+            ));
+        }
+        // A key set to null is absent, as in the Python bindings.
+        entry.retain(|_, path| !path.is_null());
+        if entry.len() != 1 {
+            let found = if entry.is_empty() { "neither" } else { "both" };
+            return Err(format!(
+                "{field}: must contain exactly one of `skill` or `folder`, found {found}"
+            ));
+        }
+        let (key, path) = entry.into_iter().next().expect("entry has exactly one key");
+        let Value::String(path) = path else {
+            return Err(format!("{field}.{key}: must be a string path"));
+        };
+        if path.trim().is_empty() {
+            return Err(format!("{field}.{key}: must be a non-empty path"));
+        }
+        let path = PathBuf::from(path);
+        Ok(if key == "skill" {
+            Self::Skill(path)
+        } else {
+            Self::Folder(path)
+        })
+    }
+}
+
+/// Let each closed `SkillDirectory` variant carry the other key as `null`,
+/// matching [`SkillDirectory::from_value`].
+fn allow_null_skill_directory_key(schema: &mut schemars::Schema) {
+    let Some(variants) = schema.get_mut("oneOf").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for variant in variants {
+        let Some(properties) = variant.get_mut("properties").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let other = if properties.contains_key("skill") {
+            "folder"
+        } else {
+            "skill"
+        };
+        properties.insert(other.to_string(), serde_json::json!({"type": "null"}));
+    }
+}
+
+impl<'de> Deserialize<'de> for SkillDirectory {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Self::from_value("skill directory entry", Value::deserialize(deserializer)?)
+            .map_err(D::Error::custom)
+    }
+}
+
+fn deserialize_skill_directories_at<'de, D>(
+    deserializer: D,
+    field: &str,
+) -> std::result::Result<Option<Vec<SkillDirectory>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(entries) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let Value::Array(entries) = entries else {
+        return Err(D::Error::custom(format!(
+            "{field}: must be a list of skill directory entries"
+        )));
+    };
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| SkillDirectory::from_value(&format!("{field}[{index}]"), entry))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map(Some)
+        .map_err(D::Error::custom)
+}
+
+fn deserialize_config_skill_directories<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<SkillDirectory>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_skill_directories_at(deserializer, "skills.directories")
+}
+
+pub(crate) fn deserialize_agent_skill_directories<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<SkillDirectory>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_skill_directories_at(deserializer, "agent_config.skills.directories")
+}
+
+/// Bundled-skill selection.
+///
+/// `include` and `exclude` are mutually exclusive, and neither may be combined
+/// with `enabled: false`; a `null` list reads as omitted. An empty `include`
+/// selects no bundled skills; an empty `exclude` selects all of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("not" = {"anyOf": [
+    {
+        "required": ["include", "exclude"],
+        "properties": {"include": {"type": "array"}, "exclude": {"type": "array"}}
+    },
+    {
+        "required": ["enabled", "include"],
+        "properties": {"enabled": {"const": false}, "include": {"type": "array"}}
+    },
+    {
+        "required": ["enabled", "exclude"],
+        "properties": {"enabled": {"const": false}, "exclude": {"type": "array"}}
+    }
+]}))]
+pub struct BundledSkills {
+    /// Whether bundled skills load at all.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Load only these bundled skills. `None` and `[]` differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(inner(length(min = 1), regex(pattern = r"\S")))]
+    pub include: Option<Vec<String>>,
+    /// Load every bundled skill except these. `None` and `[]` differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(inner(length(min = 1), regex(pattern = r"\S")))]
+    pub exclude: Option<Vec<String>>,
+}
+
+impl Default for BundledSkills {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            include: None,
+            exclude: None,
+        }
+    }
+}
+
+/// How two `skills.directories` entries that provide the same skill name resolve.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillDuplicatePolicy {
+    /// Start fails, naming both entries.
+    Reject,
+    /// The later entry's skill loads.
+    LastWins,
+    /// The earlier entry's skill loads.
+    FirstWins,
+}
+
+impl SkillDuplicatePolicy {
+    /// Stable wire name for this policy.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::LastWins => "last_wins",
+            Self::FirstWins => "first_wins",
+        }
+    }
 }
 
 /// MCP capability configuration.
@@ -1924,8 +2603,32 @@ pub(crate) fn validate_config(config: &FabricConfig) -> Result<()> {
             }
         }
     }
+    if let Some(limits) = config.runtime.response_limits {
+        for (name, value) in [
+            ("max_response_bytes", limits.max_response_bytes),
+            ("max_artifact_bytes", limits.max_artifact_bytes),
+            ("max_artifact_files", limits.max_artifact_files),
+            ("max_artifact_file_bytes", limits.max_artifact_file_bytes),
+        ] {
+            if value == 0 {
+                return invalid_config(
+                    format!("runtime.response_limits.{name}"),
+                    "must be greater than zero",
+                );
+            }
+        }
+    }
+    if let Some(skills) = &config.skills {
+        validate_skill_config(skills)?;
+    }
     if config.runtime.max_turns == Some(0) {
         return invalid_config("runtime.max_turns", "must be greater than zero");
+    }
+    if config.runtime.keep_state && !is_one_folder_name(&config.metadata.name) {
+        return invalid_config(
+            "metadata.name",
+            "must be usable as one folder name on Linux, macOS, and Windows when runtime.keep_state is set: not empty, `.` or `..`, without `/`, `\\`, `<>:\"|?*` or control characters, not ending in a space or `.`, and not a Windows device name such as `CON` or `NUL`",
+        );
     }
     if let Some(timeout) = config.runtime.timeout_seconds
         && (!timeout.is_finite()
@@ -2381,11 +3084,224 @@ fn relay_legacy_flat_otel_field(contains_field: impl Fn(&str) -> bool) -> Option
         .find(|field| contains_field(field))
 }
 
+/// Check the structured skill rules that do not depend on the selected adapter.
+fn validate_skill_config(skills: &SkillConfig) -> Result<()> {
+    if skills.directories.is_some() && !skills.paths.is_empty() {
+        return invalid_config(
+            "skills.directories",
+            "cannot be combined with skills.paths; use one or the other (an empty skills.paths is the same as omitting it)",
+        );
+    }
+    // Serde already rejects blank paths; this covers values built in Rust.
+    for (index, entry) in skills.directories.iter().flatten().enumerate() {
+        if entry.path().to_string_lossy().trim().is_empty() {
+            return invalid_config(
+                format!("skills.directories[{index}].{}", entry.kind().as_str()),
+                "must be a non-empty path",
+            );
+        }
+    }
+    if skills.duplicates.is_some() && skills.directories.is_none() {
+        return invalid_config("skills.duplicates", "requires skills.directories");
+    }
+    if let Some(bundled) = &skills.bundled {
+        if bundled.include.is_some() && bundled.exclude.is_some() {
+            return invalid_config(
+                "skills.bundled",
+                "set at most one of include or exclude, even when empty",
+            );
+        }
+        for (field, names) in [
+            ("skills.bundled.include", &bundled.include),
+            ("skills.bundled.exclude", &bundled.exclude),
+        ] {
+            let Some(names) = names else {
+                continue;
+            };
+            if !bundled.enabled {
+                return invalid_config(field, "cannot be set when skills.bundled.enabled is false");
+            }
+            validate_names(field, names)?;
+        }
+    }
+    Ok(())
+}
+
+/// Return every adapter-capability problem with the structured skill fields
+/// (`directories`, `bundled` and `duplicates`) as `(field, reason)` pairs.
+///
+/// `skills.paths` keeps its route-based check in [`resolve_capability_plan`].
+fn skill_support_issues(
+    skills: &SkillConfig,
+    descriptor: Option<&AdapterDescriptor>,
+) -> Vec<(String, String)> {
+    let accepts_skills = descriptor.is_some_and(|descriptor| {
+        descriptor
+            .config
+            .accepts
+            .contains(&AdapterConfigField::Skills)
+    });
+    let support = descriptor.and_then(|descriptor| descriptor.skills.as_ref());
+    let mut issues = Vec::new();
+    let not_accepted =
+        || "the adapter does not declare `skills` support in config.accepts".to_string();
+
+    if let Some(directories) = skills.directories.as_ref().filter(|dirs| !dirs.is_empty()) {
+        match support.and_then(|support| support.directory_loading.as_ref()) {
+            _ if !accepts_skills => issues.push(("skills.directories".to_string(), not_accepted())),
+            None => issues.push((
+                "skills.directories".to_string(),
+                "the adapter does not declare `skills.directory_loading` support".to_string(),
+            )),
+            Some(loading) => {
+                for (index, entry) in directories.iter().enumerate() {
+                    let kind = entry.kind();
+                    if !loading.supported_entries.contains(&kind) {
+                        let supported = loading
+                            .supported_entries
+                            .iter()
+                            .map(|kind| kind.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        issues.push((
+                            format!("skills.directories[{index}].{}", kind.as_str()),
+                            format!(
+                                "the adapter does not support `{}` entries; supported entries: {supported}",
+                                kind.as_str()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(bundled) = &skills.bundled {
+        match support.and_then(|support| support.bundled.as_ref()) {
+            _ if !accepts_skills => issues.push(("skills.bundled".to_string(), not_accepted())),
+            None => issues.push((
+                "skills.bundled".to_string(),
+                "the adapter does not declare `skills.bundled` support".to_string(),
+            )),
+            Some(bundled_support) => {
+                let (field, supported, operation) = if !bundled.enabled {
+                    (
+                        "skills.bundled.enabled",
+                        bundled_support.supports_disable,
+                        "disabling bundled skills (`supports_disable`)",
+                    )
+                } else if bundled.include.is_some() {
+                    (
+                        "skills.bundled.include",
+                        bundled_support.supports_include,
+                        "selecting bundled skills with include (`supports_include`)",
+                    )
+                } else if bundled.exclude.is_some() {
+                    (
+                        "skills.bundled.exclude",
+                        bundled_support.supports_exclude,
+                        "filtering bundled skills with exclude (`supports_exclude`)",
+                    )
+                } else {
+                    (
+                        "skills.bundled",
+                        bundled_support.supports_enable,
+                        "enabling all bundled skills (`supports_enable`)",
+                    )
+                };
+                if !supported {
+                    issues.push((
+                        field.to_string(),
+                        format!("the adapter does not support {operation}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(policy) = skills.duplicates {
+        match support.and_then(|support| support.duplicates.as_ref()) {
+            _ if !accepts_skills => issues.push(("skills.duplicates".to_string(), not_accepted())),
+            None => issues.push((
+                "skills.duplicates".to_string(),
+                "the adapter does not declare `skills.duplicates` support".to_string(),
+            )),
+            // The policy travels with `directories`, so it needs directory
+            // loading too. Loaded descriptors cannot omit it; built ones can.
+            Some(_) if support.is_some_and(|support| support.directory_loading.is_none()) => issues
+                .push((
+                    "skills.duplicates".to_string(),
+                    "the adapter does not declare `skills.directory_loading` support, which \
+                     `skills.duplicates` requires"
+                        .to_string(),
+                )),
+            Some(duplicates) if !duplicates.supported_policies.contains(&policy) => {
+                let supported = duplicates
+                    .supported_policies
+                    .iter()
+                    .map(|policy| policy.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                issues.push((
+                    "skills.duplicates".to_string(),
+                    format!(
+                        "policy `{}` is not supported; supported policies: {supported}",
+                        policy.as_str()
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    issues
+}
+
 fn validate_names(field: &str, names: &[String]) -> Result<()> {
     if names.iter().any(|name| name.trim().is_empty()) {
         return invalid_config(field, "entries must be non-empty strings");
     }
     Ok(())
+}
+
+/// Whether a name can be one path component on every platform Fabric runs on,
+/// including Windows: not empty, `.` or `..`, without a path separator,
+/// `<>:"|?*` or a control character, not ending in a space or `.`, and not a
+/// Windows device name such as `CON` or `NUL.txt`.
+pub(crate) fn is_one_folder_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && !name.chars().any(|character| {
+            matches!(
+                character,
+                '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
+            ) || character.is_control()
+        })
+        && !name.ends_with([' ', '.'])
+        && !is_windows_device_name(name)
+}
+
+/// Windows reserves these names, with or without an extension, in any folder.
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let Some(number) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    let mut characters = number.chars();
+    matches!(
+        (characters.next(), characters.next()),
+        (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+    )
 }
 
 fn invalid_config<T>(field: impl Into<String>, reason: impl Into<String>) -> Result<T> {
@@ -2425,117 +3341,328 @@ pub fn resolve_run_plan_from_config_with_adapter_directories(
     )
 }
 
-/// Validated supplied metadata for host admission, never an execution plan.
-#[doc(hidden)]
+/// Metadata-only inspection result. This value cannot start a runtime.
 #[derive(Debug, Serialize)]
+#[non_exhaustive]
 pub struct AdapterInspection {
-    /// Core-normalized supplied descriptor.
+    /// Core-normalized supplied descriptor, also used for fingerprinting.
     pub descriptor: AdapterDescriptor,
-    /// Core-normalized supplied workflow target, when selected.
+    /// Core-normalized workflow target, when selected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_descriptor: Option<AdapterTargetDescriptor>,
-    /// Requested providers and their resolved configuration.
+    /// Requested providers and their resolved configuration, only on success.
     pub telemetry_plan: Option<TelemetryPlan>,
+    /// Compatibility failures in deterministic field/reason order.
+    pub issues: Vec<AdapterCompatibilityIssue>,
 }
 
-/// Inspect supplied host metadata without executable descriptor discovery.
+/// Inspect canonical descriptor values without discovery, filesystem access, or runtime startup.
 ///
-/// The supplied file is an inspection-only metadata copy. Task-local discovery
-/// inputs, repository adapters, installed packages, and interpreters are not
-/// consulted. Only normalized metadata is returned; it cannot start a runtime.
-#[doc(hidden)]
+/// Pass `diagnostics = true` to return compatibility failures in `issues`;
+/// `false` returns an error for incompatibilities.
+/// Malformed configurations, descriptors, schemas, and selector mismatches are errors.
+/// Settings, tool-definition schemas, and extensions retain their first-error boundary; independent model, tool-routing, and MCP checks aggregate.
+/// Compatibility is conditional on the supplied metadata, not runtime readiness.
 pub fn inspect_adapter_config(
     mut config: FabricConfig,
-    descriptor_path: &Path,
-    target_descriptor_path: Option<&Path>,
+    descriptor: &AdapterDescriptor,
+    target_descriptor: Option<&AdapterTargetDescriptor>,
+    diagnostics: bool,
 ) -> Result<AdapterInspection> {
-    if config.workflow.is_some() != target_descriptor_path.is_some() {
+    if config.workflow.is_some() != target_descriptor.is_some() {
         return invalid_config(
             "workflow",
             "workflow inspection requires exactly one supplied target descriptor",
         );
     }
+    // Discovery belongs to the task and is never consulted for host inspection.
     config.discovery = None;
-    validate_config(&config)?;
-    let path = descriptor_path
-        .canonicalize()
-        .map_err(|source| FabricError::Read {
-            path: descriptor_path.to_path_buf(),
-            source,
-        })?;
-    let descriptor = load_adapter_descriptor(&path)?;
+    validate_inspection_config(&config)?;
+    // These paths are diagnostic labels only, never filesystem origins.
+    validate_adapter_descriptor_shape(descriptor, Path::new("<supplied adapter>"))?;
     if config
         .harness
         .as_ref()
-        .is_some_and(|harness| harness.adapter_id != descriptor.adapter_id)
+        .is_some_and(|h| h.adapter_id != descriptor.adapter_id)
     {
         return invalid_config(
             "harness.adapter_id",
             "does not match supplied host metadata",
         );
     }
-    let base_dir = path
-        .parent()
-        .expect("canonical descriptor has a parent")
-        .to_path_buf();
-    let resolved = ResolvedAdapterDescriptor {
-        provenance: vec![DescriptorProvenance {
-            source: DescriptorSource::ExplicitLocal,
-            path,
-            root: base_dir.clone(),
-        }],
-        descriptor: descriptor.clone(),
-    };
-    let target = target_descriptor_path
-        .map(|supplied| {
-            let path = supplied
-                .canonicalize()
-                .map_err(|source| FabricError::Read {
-                    path: supplied.to_path_buf(),
-                    source,
-                })?;
-            let target = load_adapter_target_descriptor(&path)?;
-            let workflow = config.workflow.as_ref().expect("target requires workflow");
-            if target.id != workflow.target_id {
-                return invalid_config(
-                    "workflow.target_id",
-                    "does not match supplied host metadata",
-                );
-            }
-            if target.adapter_id != descriptor.adapter_id {
-                return invalid_config(
-                    "workflow.target_id",
-                    "target adapter does not match supplied host adapter",
-                );
-            }
-            let target_type = target.target_type();
-            if !descriptor.target_types.contains(&target_type) {
-                return Err(FabricError::AdapterDescriptorUnsupported {
-                    adapter_id: descriptor.adapter_id.clone(),
-                    field: "target_types",
-                    value: target_type.as_str().to_string(),
-                });
-            }
-            Ok(ResolvedAdapterTargetDescriptor {
-                provenance: vec![DescriptorProvenance {
-                    source: DescriptorSource::ExplicitLocal,
-                    root: path
-                        .parent()
-                        .expect("canonical descriptor has a parent")
-                        .to_path_buf(),
-                    path,
-                }],
-                descriptor: target,
-            })
-        })
-        .transpose()?;
-    let target_descriptor = target.as_ref().map(|resolved| resolved.descriptor.clone());
-    let plan = resolve_selected_descriptors(config, base_dir, Some(resolved), target, true)?;
+    if let Some(target) = target_descriptor {
+        validate_adapter_target_descriptor_shape(target, Path::new("<supplied target>"))?;
+        if target.id
+            != config
+                .workflow
+                .as_ref()
+                .expect("target requires workflow")
+                .target_id
+        {
+            return invalid_config(
+                "workflow.target_id",
+                "does not match supplied host metadata",
+            );
+        }
+        if target.adapter_id != descriptor.adapter_id {
+            return invalid_config(
+                "workflow.target_id",
+                "target adapter does not match supplied host adapter",
+            );
+        }
+    }
+    let (issues, telemetry_plan) =
+        inspect_metadata_compatibility(&config, descriptor, target_descriptor)?;
+    if !diagnostics && let Some(issue) = issues.first() {
+        return Err(FabricError::AdapterCompatibility {
+            adapter_id: issue.adapter_id.clone(),
+            field: issue.field.clone(),
+            reason: issue.reason.clone(),
+        });
+    }
     Ok(AdapterInspection {
-        descriptor,
-        target_descriptor,
-        telemetry_plan: plan.telemetry_plan,
+        descriptor: descriptor.clone(),
+        target_descriptor: target_descriptor.cloned(),
+        telemetry_plan,
+        issues,
     })
+}
+
+/// Validate metadata-independent inspection inputs without filesystem discovery.
+#[doc(hidden)]
+pub fn validate_inspection_config(config: &FabricConfig) -> Result<()> {
+    validate_config(config)?;
+    validate_runtime_artifacts(config)?;
+    relay_atif_state(config)?;
+    Ok(())
+}
+
+#[derive(Debug)]
+enum MetadataValidationError {
+    Compatibility(AdapterCompatibilityIssue),
+    ExtensionSchema(AdapterCompatibilityIssue),
+    AdapterSchema(String),
+    TargetSchema(String),
+    Other(FabricError),
+}
+
+type MetadataResult<T> = std::result::Result<T, MetadataValidationError>;
+
+impl From<FabricError> for MetadataValidationError {
+    fn from(error: FabricError) -> Self {
+        Self::Other(error)
+    }
+}
+
+fn metadata_error(
+    error: MetadataValidationError,
+    adapter: Option<&ResolvedAdapterDescriptor>,
+    target: Option<&ResolvedAdapterTargetDescriptor>,
+) -> FabricError {
+    match error {
+        MetadataValidationError::Compatibility(issue)
+        | MetadataValidationError::ExtensionSchema(issue) => FabricError::AdapterCompatibility {
+            adapter_id: issue.adapter_id,
+            field: issue.field,
+            reason: issue.reason,
+        },
+        MetadataValidationError::AdapterSchema(message) => FabricError::InvalidAdapterDescriptor {
+            path: adapter
+                .map(|a| a.primary().path.clone())
+                .unwrap_or_else(|| PathBuf::from("<supplied adapter>")),
+            message,
+        },
+        MetadataValidationError::TargetSchema(message) => {
+            FabricError::InvalidAdapterTargetDescriptor {
+                path: target
+                    .map(|t| t.primary().path.clone())
+                    .unwrap_or_else(|| PathBuf::from("<supplied target>")),
+                message,
+            }
+        }
+        MetadataValidationError::Other(error) => error,
+    }
+}
+
+// Check this static configuration requirement without resolving execution paths.
+fn validate_runtime_artifacts(config: &FabricConfig) -> Result<()> {
+    if config.runtime.keep_state
+        && config.runtime.artifacts.is_none()
+        && config
+            .environment
+            .as_ref()
+            .is_none_or(|environment| environment.artifacts.is_none())
+    {
+        return invalid_config(
+            "runtime.keep_state",
+            "requires an artifact directory, from runtime.artifacts or environment.artifacts",
+        );
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct RelayAtifState {
+    components: usize,
+    requested: bool,
+}
+
+fn relay_atif_state(config: &FabricConfig) -> Result<RelayAtifState> {
+    let mut state = RelayAtifState::default();
+    if !config
+        .telemetry
+        .as_ref()
+        .is_some_and(|t| t.providers.contains_key(&TelemetryProvider::Relay))
+    {
+        return Ok(state);
+    }
+    let Some(relay) = config.relay.as_ref() else {
+        return Ok(state);
+    };
+    if let Some(observability) = relay.observability.as_ref() {
+        state.components += 1;
+        state.requested |= observability.atif.as_ref().is_some_and(|atif| atif.enabled);
+    }
+    for (index, component) in relay.components.iter().enumerate() {
+        if component.kind != "observability" {
+            continue;
+        }
+        state.components += 1;
+        if !component.enabled {
+            continue;
+        }
+        let Some(atif) = component.config.get("atif") else {
+            continue;
+        };
+        if atif.is_null() {
+            continue;
+        }
+        let Some(atif) = atif.as_object() else {
+            return invalid_config(
+                format!("relay.components.{index}.config.atif"),
+                "Relay ATIF admission requires an object with a boolean enabled field",
+            );
+        };
+        match atif.get("enabled") {
+            None => {}
+            Some(Value::Bool(enabled)) => state.requested |= *enabled,
+            Some(_) => {
+                return invalid_config(
+                    format!("relay.components.{index}.config.atif.enabled"),
+                    "Relay ATIF admission requires an object with a boolean enabled field",
+                );
+            }
+        }
+    }
+    Ok(state)
+}
+
+fn validate_relay_atif_metadata(
+    config: &FabricConfig,
+    descriptor: Option<&AdapterDescriptor>,
+) -> MetadataResult<()> {
+    let atif = relay_atif_state(config)?;
+    let Some(descriptor) = descriptor else {
+        return Ok(());
+    };
+    let supports_atif = descriptor
+        .telemetry
+        .providers
+        .get(&TelemetryProvider::Relay)
+        .is_some_and(|provider| provider.outputs.iter().any(|output| output == "atif"));
+    if atif.requested && (atif.components != 1 || !supports_atif) {
+        return incompatible(
+            descriptor,
+            "telemetry.providers.relay".to_string(),
+            "Cannot confirm requested Relay ATIF output: the provider must declare ATIF and exactly one observability component must enable it",
+        );
+    }
+    Ok(())
+}
+
+// Execution's provenance-aware wrappers use the same metadata validators.
+// Inspection never constructs resolved descriptors or a RunPlan.
+fn inspect_metadata_compatibility(
+    config: &FabricConfig,
+    descriptor: &AdapterDescriptor,
+    target: Option<&AdapterTargetDescriptor>,
+) -> Result<(Vec<AdapterCompatibilityIssue>, Option<TelemetryPlan>)> {
+    let mut issues = adapter_config_compatibility_issues(config, Some(descriptor));
+    if let Some(target) = target
+        && !descriptor.target_types.contains(&target.target_type())
+    {
+        issues.push(AdapterCompatibilityIssue {
+            adapter_id: descriptor.adapter_id.clone(),
+            field: "workflow.target_id".to_string(),
+            reason: "the selected adapter does not declare support for the supplied target type"
+                .to_string(),
+        });
+    }
+
+    for result in [
+        validate_harness_settings_metadata(config, Some(descriptor)),
+        validate_workflow_metadata(config, target),
+        validate_tool_definitions_metadata(config, Some(descriptor)),
+        validate_agent_config_extensions_metadata(config, Some(descriptor), target),
+        validate_relay_atif_metadata(config, Some(descriptor)),
+    ] {
+        match result {
+            Ok(()) => {}
+            Err(
+                MetadataValidationError::Compatibility(issue)
+                | MetadataValidationError::ExtensionSchema(issue),
+            ) => issues.push(issue),
+            Err(error) => return Err(metadata_error(error, None, None)),
+        }
+    }
+    // Capability routing is pure: paths here are only lexically joined and are
+    // never opened. In particular this includes tools.enabled and tools.blocked.
+    let capabilities = resolve_capability_plan_metadata(config, Path::new(""), Some(descriptor));
+    for route in &capabilities.routes {
+        if route.target == CapabilityTarget::Unsupported {
+            issues.push(AdapterCompatibilityIssue {
+                adapter_id: descriptor.adapter_id.clone(),
+                field: route.config_field(),
+                reason: route.reason.clone(),
+            });
+        }
+    }
+    // Telemetry retains a first-error boundary, but valid incompatible input
+    // still belongs in a diagnostic report rather than an input error.
+    let telemetry_plan = match resolve_telemetry_plan(config, Some(descriptor)) {
+        Ok(plan) => plan,
+        Err(FabricError::AdapterDescriptorUnsupported { field, .. }) => {
+            issues.push(AdapterCompatibilityIssue {
+                adapter_id: descriptor.adapter_id.clone(),
+                field: field.to_string(),
+                reason: "the adapter does not declare the selected telemetry provider".to_string(),
+            });
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    issues.sort_by(|a, b| (&a.field, &a.reason).cmp(&(&b.field, &b.reason)));
+    issues.dedup();
+    let telemetry_plan = if issues.is_empty() {
+        telemetry_plan
+    } else {
+        None
+    };
+    Ok((issues, telemetry_plan))
+}
+
+fn incompatible<T>(
+    descriptor: &AdapterDescriptor,
+    field: String,
+    reason: impl Into<String>,
+) -> MetadataResult<T> {
+    Err(MetadataValidationError::Compatibility(
+        AdapterCompatibilityIssue {
+            adapter_id: descriptor.adapter_id.clone(),
+            field,
+            reason: reason.into(),
+        },
+    ))
 }
 
 /// Resolve a typed Fabric config while retaining adapter incompatibilities for diagnostics.
@@ -2635,13 +3762,16 @@ fn resolve_selected_descriptors(
     )?;
     let resolution = resolve_resolution(&config, descriptor)?;
     let environment_plan = resolve_environment_plan(&config, &base_dir);
+    validate_runtime_artifacts(&config)?;
     validate_control_location(descriptor, environment_plan.as_ref())?;
     let capability_plan = resolve_capability_plan(&config, &base_dir, adapter_descriptor.as_ref());
     if enforce_compatibility {
         validate_capability_plan_compatibility(&capability_plan, descriptor)?;
     }
-    let capabilities = resolve_runtime_capabilities(&config, descriptor);
+    let capabilities = resolve_runtime_capabilities(descriptor);
     let telemetry_plan = resolve_telemetry_plan(&config, descriptor)?;
+    validate_relay_atif_metadata(&config, descriptor)
+        .map_err(|error| metadata_error(error, adapter_descriptor.as_ref(), None))?;
     let agent_config = project_agent_config(
         &config,
         &capability_plan,
@@ -2649,6 +3779,7 @@ fn resolve_selected_descriptors(
         adapter_target_descriptor.as_ref(),
     );
     Ok(RunPlan {
+        session_ref: None,
         agent_name: config.metadata.name.clone(),
         base_dir,
         config,
@@ -2700,11 +3831,16 @@ pub(crate) fn validate_adapter_config_compatibility(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AdapterCompatibilityIssue {
-    pub(crate) adapter_id: String,
-    pub(crate) field: String,
-    pub(crate) reason: String,
+/// A configuration field unsupported by the selected adapter metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct AdapterCompatibilityIssue {
+    /// Selected adapter identifier.
+    pub adapter_id: String,
+    /// NeMo Fabric configuration path.
+    pub field: String,
+    /// Value-free explanation of the incompatibility.
+    pub reason: String,
 }
 
 /// Return normalized sampling fields that a legacy adapter still accepts through
@@ -2781,6 +3917,35 @@ pub(crate) fn adapter_config_compatibility_issues(
     };
     let mut issues = Vec::new();
 
+    if let Some(schema) = &descriptor.config_schema {
+        match jsonschema::validator_for(&Value::Object(schema.clone())) {
+            Ok(validator) => {
+                let value = serde_json::to_value(config)
+                    .expect("typed configuration is always JSON serializable");
+                for error in validator.iter_errors(&value) {
+                    let path = schema_error_path(&error, "config");
+                    issues.push(incompatible(
+                        path.strip_prefix("config.").unwrap_or(&path).to_string(),
+                        // A cross-field error can contain the entire config instance.
+                        // Report only its schema location, never configured values.
+                        format!(
+                            "{} (schema path: {})",
+                            schema
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .unwrap_or("does not satisfy the adapter config schema"),
+                            error.schema_path()
+                        ),
+                    ));
+                }
+            }
+            Err(_) => issues.push(incompatible(
+                "config_schema".to_string(),
+                "the adapter config schema is invalid".to_string(),
+            )),
+        }
+    }
+
     if let Some(system) = config
         .instructions
         .as_ref()
@@ -2805,11 +3970,17 @@ pub(crate) fn adapter_config_compatibility_issues(
             issues.push(incompatible(
                 "instructions.system.mode".to_string(),
                 format!(
-                    "mode `{}` is not supported; supported modes: {supported}",
-                    system.mode.as_str()
+                    "requested instruction mode is not supported; supported modes: {supported}"
                 ),
             ));
         }
+    }
+    if config.runtime.keep_state && !accepts(AdapterConfigField::KeepState) {
+        issues.push(incompatible(
+            "runtime.keep_state".to_string(),
+            "the adapter does not declare that it keeps its state in an agent-named folder"
+                .to_string(),
+        ));
     }
     if config.runtime.max_turns.is_some() && !accepts(AdapterConfigField::MaxTurns) {
         issues.push(incompatible(
@@ -2828,80 +3999,89 @@ pub(crate) fn adapter_config_compatibility_issues(
             "the adapter does not consume normalized tool definitions".to_string(),
         ));
     }
+    if let Some(skills) = &config.skills {
+        issues.extend(
+            skill_support_issues(skills, Some(descriptor))
+                .into_iter()
+                .map(|(field, reason)| incompatible(field, reason)),
+        );
+    }
     if !config.models.is_empty() && !accepts(AdapterConfigField::Models) {
         issues.push(incompatible(
             "models".to_string(),
             "the adapter does not consume normalized model configuration".to_string(),
         ));
-        return issues;
-    };
-
-    match (config.models.contains_key("default"), config.models.len()) {
-        (true, _) | (false, 0 | 1) => {}
-        (false, _) => {
-            issues.push(incompatible(
-                "models".to_string(),
-                "multiple model roles are configured and no default role selects one".to_string(),
-            ));
-        }
     }
 
-    if let Some(schema) = &descriptor.model_schema {
-        let schema = Value::Object(schema.clone());
-        let validator = jsonschema::validator_for(&schema)
-            .expect("adapter model schema was validated during descriptor resolution");
-        for (role, model) in &config.models {
-            let legacy_extensions = legacy_model_sampling_extensions(model, descriptor);
-            let mut value = serde_json::to_value(model)
-                .expect("typed model configuration is always JSON serializable");
-            if let Some(object) = value.as_object_mut() {
-                for extension in model.extensions.keys() {
-                    object.remove(extension);
-                }
-                for extension in legacy_extensions.keys() {
-                    object.remove(extension);
-                }
-            }
-            for error in validator.iter_errors(&value) {
+    if accepts(AdapterConfigField::Models) {
+        match (config.models.contains_key("default"), config.models.len()) {
+            (true, _) | (false, 0 | 1) => {}
+            (false, _) => {
                 issues.push(incompatible(
-                    schema_error_path(&error, &format!("models.{role}")),
-                    schema_error_reason(&error, "adapter model schema"),
+                    "models".to_string(),
+                    "multiple model roles are configured and no default role selects one"
+                        .to_string(),
                 ));
             }
         }
-    }
 
-    for (role, model) in &config.models {
-        let legacy_extensions = legacy_model_sampling_extensions(model, descriptor);
-        if model.base_url.is_some() && !accepts(AdapterConfigField::ModelBaseUrl) {
-            issues.push(incompatible(
-                format!("models.{role}.base_url"),
-                "the adapter does not declare custom endpoint support".to_string(),
-            ));
+        if let Some(schema) = &descriptor.model_schema {
+            let schema = Value::Object(schema.clone());
+            let validator = jsonschema::validator_for(&schema)
+                .expect("adapter model schema was validated during descriptor resolution");
+            for (role, model) in &config.models {
+                let legacy_extensions = legacy_model_sampling_extensions(model, descriptor);
+                let mut value = serde_json::to_value(model)
+                    .expect("typed model configuration is always JSON serializable");
+                if let Some(object) = value.as_object_mut() {
+                    for extension in model.extensions.keys() {
+                        object.remove(extension);
+                    }
+                    for extension in legacy_extensions.keys() {
+                        object.remove(extension);
+                    }
+                }
+                for error in validator.iter_errors(&value) {
+                    issues.push(incompatible(
+                        schema_error_path(&error, &format!("models.{role}")),
+                        schema_error_reason(&error, "adapter model schema"),
+                    ));
+                }
+            }
         }
-        if model.temperature.is_some() && !accepts(AdapterConfigField::ModelTemperature) {
-            issues.push(incompatible(
-                format!("models.{role}.temperature"),
-                "the adapter does not declare an equivalent native mapping".to_string(),
-            ));
-        }
-        if model.top_p.is_some()
-            && !accepts(AdapterConfigField::ModelTopP)
-            && !legacy_extensions.contains_key("top_p")
-        {
-            issues.push(incompatible(
-                format!("models.{role}.top_p"),
-                "the adapter does not declare an equivalent native mapping".to_string(),
-            ));
-        }
-        if model.max_tokens.is_some()
-            && !accepts(AdapterConfigField::ModelMaxTokens)
-            && !legacy_extensions.contains_key("max_tokens")
-        {
-            issues.push(incompatible(
-                format!("models.{role}.max_tokens"),
-                "the adapter does not declare an equivalent native mapping".to_string(),
-            ));
+
+        for (role, model) in &config.models {
+            let legacy_extensions = legacy_model_sampling_extensions(model, descriptor);
+            if model.base_url.is_some() && !accepts(AdapterConfigField::ModelBaseUrl) {
+                issues.push(incompatible(
+                    format!("models.{role}.base_url"),
+                    "the adapter does not declare custom endpoint support".to_string(),
+                ));
+            }
+            if model.temperature.is_some() && !accepts(AdapterConfigField::ModelTemperature) {
+                issues.push(incompatible(
+                    format!("models.{role}.temperature"),
+                    "the adapter does not declare an equivalent native mapping".to_string(),
+                ));
+            }
+            if model.top_p.is_some()
+                && !accepts(AdapterConfigField::ModelTopP)
+                && !legacy_extensions.contains_key("top_p")
+            {
+                issues.push(incompatible(
+                    format!("models.{role}.top_p"),
+                    "the adapter does not declare an equivalent native mapping".to_string(),
+                ));
+            }
+            if model.max_tokens.is_some()
+                && !accepts(AdapterConfigField::ModelMaxTokens)
+                && !legacy_extensions.contains_key("max_tokens")
+            {
+                issues.push(incompatible(
+                    format!("models.{role}.max_tokens"),
+                    "the adapter does not declare an equivalent native mapping".to_string(),
+                ));
+            }
         }
     }
     for (name, server) in config.mcp.iter().flat_map(|mcp| mcp.servers.iter()) {
@@ -3052,7 +4232,33 @@ fn validate_adapter_descriptor_shape(descriptor: &AdapterDescriptor, path: &Path
             );
         }
     }
+    if let Some(skills) = &descriptor.skills {
+        // Public Rust structs can bypass custom deserializers. Reapply the
+        // canonical skill contract, including directory-loading invariants.
+        let value = serde_json::to_value(skills).map_err(FabricError::SerializeJson)?;
+        let validated: AdapterSkillsSupport =
+            serde_json::from_value(value).map_err(|_| FabricError::InvalidAdapterDescriptor {
+                path: path.to_path_buf(),
+                message: "skills metadata violates the adapter contract".to_string(),
+            })?;
+        // Flattened extension keys must not mask invalid typed field values.
+        if &validated != skills {
+            return invalid_adapter_descriptor(path, "skills metadata is not canonical");
+        }
+    }
+    // A duplicate policy applies only between `skills.directories` entries,
+    // which reach only adapters that load them.
+    if let Some(skills) = &descriptor.skills
+        && skills.duplicates.is_some()
+        && skills.directory_loading.is_none()
+    {
+        return invalid_adapter_descriptor(
+            path,
+            "skills.duplicates requires skills.directory_loading",
+        );
+    }
     for (field, schema) in [
+        ("config_schema", descriptor.config_schema.as_ref()),
         ("settings_schema", descriptor.settings_schema.as_ref()),
         ("model_schema", descriptor.model_schema.as_ref()),
         (
@@ -3173,13 +4379,33 @@ pub(crate) fn validate_harness_settings(
     config: &FabricConfig,
     resolved: Option<&ResolvedAdapterDescriptor>,
 ) -> Result<()> {
+    validate_harness_settings_metadata(config, resolved.map(|r| &r.descriptor)).map_err(|error| {
+        match (metadata_error(error, resolved, None), resolved) {
+            (FabricError::AdapterCompatibility { field, reason, .. }, Some(resolved)) => {
+                FabricError::InvalidHarnessSettings {
+                    adapter_id: resolved.descriptor.adapter_id.clone(),
+                    descriptor_source: resolved.primary().source,
+                    descriptor_path: resolved.primary().path.clone(),
+                    settings_path: field,
+                    reason,
+                }
+            }
+            (error, _) => error,
+        }
+    })
+}
+
+fn validate_harness_settings_metadata(
+    config: &FabricConfig,
+    resolved: Option<&AdapterDescriptor>,
+) -> MetadataResult<()> {
     let Some(resolved) = resolved else {
         return Ok(());
     };
     let Some(harness) = &config.harness else {
         return Ok(());
     };
-    let Some(schema) = &resolved.descriptor.settings_schema else {
+    let Some(schema) = &resolved.settings_schema else {
         if harness.settings.is_empty() {
             return Ok(());
         }
@@ -3188,7 +4414,7 @@ pub(crate) fn validate_harness_settings(
             .keys()
             .min()
             .expect("non-empty settings have a key");
-        return invalid_harness_settings(
+        return incompatible(
             resolved,
             format!("harness.settings.{name}"),
             "the resolved descriptor does not declare a settings_schema",
@@ -3198,15 +4424,14 @@ pub(crate) fn validate_harness_settings(
     let schema = Value::Object(schema.clone());
     let settings = Value::Object(harness.settings.clone());
     let validator = jsonschema::validator_for(&schema).map_err(|error| {
-        FabricError::InvalidAdapterDescriptor {
-            path: resolved.primary().path.clone(),
-            message: format!("settings_schema could not be compiled: {error}"),
-        }
+        MetadataValidationError::AdapterSchema(format!(
+            "settings_schema could not be compiled: {error}"
+        ))
     })?;
     if let Some(error) = validator.iter_errors(&settings).next() {
         let settings_path = schema_error_path(&error, "harness.settings");
         let reason = schema_error_reason(&error, "adapter settings schema");
-        return invalid_harness_settings(resolved, settings_path, reason);
+        return incompatible(resolved, settings_path, reason);
     }
     Ok(())
 }
@@ -3215,10 +4440,30 @@ pub(crate) fn validate_workflow(
     config: &FabricConfig,
     resolved: Option<&ResolvedAdapterTargetDescriptor>,
 ) -> Result<()> {
+    validate_workflow_metadata(config, resolved.map(|r| &r.descriptor)).map_err(|error| {
+        match (metadata_error(error, None, resolved), resolved) {
+            (FabricError::AdapterCompatibility { field, reason, .. }, Some(resolved)) => {
+                FabricError::InvalidWorkflow {
+                    adapter_id: resolved.descriptor.adapter_id.clone(),
+                    descriptor_source: resolved.primary().source,
+                    descriptor_path: resolved.primary().path.clone(),
+                    workflow_path: field,
+                    reason,
+                }
+            }
+            (error, _) => error,
+        }
+    })
+}
+
+fn validate_workflow_metadata(
+    config: &FabricConfig,
+    resolved: Option<&AdapterTargetDescriptor>,
+) -> MetadataResult<()> {
     let (Some(workflow), Some(resolved)) = (&config.workflow, resolved) else {
         return Ok(());
     };
-    let target = resolved.descriptor.target.workflow();
+    let target = resolved.target.workflow();
     let Some(schema) = &target.settings_schema else {
         if workflow.settings.is_empty() {
             return Ok(());
@@ -3228,7 +4473,7 @@ pub(crate) fn validate_workflow(
             .keys()
             .min()
             .expect("non-empty settings have a key");
-        return invalid_workflow(
+        return invalid_workflow_metadata(
             resolved,
             format!("workflow.settings.{name}"),
             "the resolved target descriptor does not declare a settings_schema",
@@ -3238,15 +4483,14 @@ pub(crate) fn validate_workflow(
     let schema = Value::Object(schema.clone());
     let settings = Value::Object(workflow.settings.clone());
     let validator = jsonschema::validator_for(&schema).map_err(|error| {
-        FabricError::InvalidAdapterTargetDescriptor {
-            path: resolved.primary().path.clone(),
-            message: format!("spec.settings_schema could not be compiled: {error}"),
-        }
+        MetadataValidationError::TargetSchema(format!(
+            "spec.settings_schema could not be compiled: {error}"
+        ))
     })?;
     if let Some(error) = validator.iter_errors(&settings).next() {
         let workflow_path = schema_error_path(&error, "workflow.settings");
         let reason = schema_error_reason(&error, "adapter target settings schema");
-        return invalid_workflow(resolved, workflow_path, reason);
+        return invalid_workflow_metadata(resolved, workflow_path, reason);
     }
     Ok(())
 }
@@ -3255,6 +4499,26 @@ pub(crate) fn validate_tool_definitions(
     config: &FabricConfig,
     resolved: Option<&ResolvedAdapterDescriptor>,
 ) -> Result<()> {
+    validate_tool_definitions_metadata(config, resolved.map(|r| &r.descriptor)).map_err(|error| {
+        match (metadata_error(error, resolved, None), resolved) {
+            (FabricError::AdapterCompatibility { field, reason, .. }, Some(resolved)) => {
+                FabricError::InvalidToolDefinition {
+                    adapter_id: resolved.descriptor.adapter_id.clone(),
+                    descriptor_source: resolved.primary().source,
+                    descriptor_path: resolved.primary().path.clone(),
+                    definition_path: field,
+                    reason,
+                }
+            }
+            (error, _) => error,
+        }
+    })
+}
+
+fn validate_tool_definitions_metadata(
+    config: &FabricConfig,
+    resolved: Option<&AdapterDescriptor>,
+) -> MetadataResult<()> {
     let Some(definitions) = config
         .tools
         .as_ref()
@@ -3266,12 +4530,12 @@ pub(crate) fn validate_tool_definitions(
     let Some(resolved) = resolved else {
         return Ok(());
     };
-    let Some(schema) = &resolved.descriptor.tool_definition_schema else {
+    let Some(schema) = &resolved.tool_definition_schema else {
         let name = definitions
             .keys()
             .next()
             .expect("non-empty definitions have a key");
-        return invalid_tool_definition(
+        return incompatible(
             resolved,
             format!("tools.definitions.{name}"),
             "the resolved descriptor does not declare a tool_definition_schema",
@@ -3280,10 +4544,9 @@ pub(crate) fn validate_tool_definitions(
 
     let schema = Value::Object(schema.clone());
     let validator = jsonschema::validator_for(&schema).map_err(|error| {
-        FabricError::InvalidAdapterDescriptor {
-            path: resolved.primary().path.clone(),
-            message: format!("tool_definition_schema could not be compiled: {error}"),
-        }
+        MetadataValidationError::AdapterSchema(format!(
+            "tool_definition_schema could not be compiled: {error}"
+        ))
     })?;
     for (name, definition) in definitions {
         let mut value = serde_json::to_value(definition).map_err(FabricError::SerializeJson)?;
@@ -3296,7 +4559,7 @@ pub(crate) fn validate_tool_definitions(
             let prefix = format!("tools.definitions.{name}");
             let definition_path = schema_error_path(&error, &prefix);
             let reason = schema_error_reason(&error, "adapter tool definition schema");
-            return invalid_tool_definition(resolved, definition_path, reason);
+            return incompatible(resolved, definition_path, reason);
         }
     }
     Ok(())
@@ -3307,12 +4570,43 @@ pub(crate) fn validate_agent_config_extensions(
     resolved: Option<&ResolvedAdapterDescriptor>,
     target: Option<&ResolvedAdapterTargetDescriptor>,
 ) -> Result<()> {
+    validate_agent_config_extensions_metadata(
+        config,
+        resolved.map(|r| &r.descriptor),
+        target.map(|t| &t.descriptor),
+    )
+    .map_err(|error| extension_execution_error(error, resolved))
+}
+
+fn extension_execution_error(
+    error: MetadataValidationError,
+    resolved: Option<&ResolvedAdapterDescriptor>,
+) -> FabricError {
+    match (error, resolved) {
+        (MetadataValidationError::ExtensionSchema(issue), Some(resolved)) => {
+            FabricError::InvalidAdapterExtension {
+                adapter_id: issue.adapter_id,
+                descriptor_source: resolved.primary().source,
+                descriptor_path: resolved.primary().path.clone(),
+                extension_path: issue.field,
+                reason: issue.reason,
+            }
+        }
+        (error, _) => metadata_error(error, resolved, None),
+    }
+}
+
+fn validate_agent_config_extensions_metadata(
+    config: &FabricConfig,
+    resolved: Option<&AdapterDescriptor>,
+    target: Option<&AdapterTargetDescriptor>,
+) -> MetadataResult<()> {
     let Some(resolved) = resolved else {
         return Ok(());
     };
     let mut validators = BTreeMap::new();
 
-    validate_extension_block(
+    validate_extension_block_metadata(
         resolved,
         AdapterExtensionPoint::AgentConfig,
         "extensions",
@@ -3320,7 +4614,7 @@ pub(crate) fn validate_agent_config_extensions(
         &mut validators,
     )?;
     if let Some(harness) = &config.harness {
-        validate_extension_block(
+        validate_extension_block_metadata(
             resolved,
             AdapterExtensionPoint::Harness,
             "harness",
@@ -3330,11 +4624,8 @@ pub(crate) fn validate_agent_config_extensions(
     }
     for (name, model) in &config.models {
         let mut extensions = model.extensions.clone();
-        extensions.extend(legacy_model_sampling_extensions(
-            model,
-            &resolved.descriptor,
-        ));
-        validate_extension_block(
+        extensions.extend(legacy_model_sampling_extensions(model, &resolved));
+        validate_extension_block_metadata(
             resolved,
             AdapterExtensionPoint::Model,
             &format!("models.{name}"),
@@ -3343,7 +4634,7 @@ pub(crate) fn validate_agent_config_extensions(
         )?;
     }
     if let Some(instructions) = &config.instructions {
-        validate_extension_block(
+        validate_extension_block_metadata(
             resolved,
             AdapterExtensionPoint::Instructions,
             "instructions",
@@ -3351,7 +4642,7 @@ pub(crate) fn validate_agent_config_extensions(
             &mut validators,
         )?;
         if let Some(system) = &instructions.system {
-            validate_extension_block(
+            validate_extension_block_metadata(
                 resolved,
                 AdapterExtensionPoint::Instruction,
                 "instructions.system",
@@ -3360,7 +4651,7 @@ pub(crate) fn validate_agent_config_extensions(
             )?;
         }
     }
-    validate_extension_block(
+    validate_extension_block_metadata(
         resolved,
         AdapterExtensionPoint::Runtime,
         "runtime",
@@ -3368,7 +4659,7 @@ pub(crate) fn validate_agent_config_extensions(
         &mut validators,
     )?;
     if let Some(skills) = &config.skills {
-        validate_extension_block(
+        validate_extension_block_metadata(
             resolved,
             AdapterExtensionPoint::Skills,
             "skills",
@@ -3377,7 +4668,7 @@ pub(crate) fn validate_agent_config_extensions(
         )?;
     }
     if let Some(mcp) = &config.mcp {
-        validate_extension_block(
+        validate_extension_block_metadata(
             resolved,
             AdapterExtensionPoint::Mcp,
             "mcp",
@@ -3385,7 +4676,7 @@ pub(crate) fn validate_agent_config_extensions(
             &mut validators,
         )?;
         for (name, server) in &mcp.servers {
-            validate_extension_block(
+            validate_extension_block_metadata(
                 resolved,
                 AdapterExtensionPoint::McpServer,
                 &format!("mcp.servers.{name}"),
@@ -3395,7 +4686,7 @@ pub(crate) fn validate_agent_config_extensions(
         }
     }
     if let Some(tools) = &config.tools {
-        validate_extension_block(
+        validate_extension_block_metadata(
             resolved,
             AdapterExtensionPoint::Tools,
             "tools",
@@ -3403,7 +4694,7 @@ pub(crate) fn validate_agent_config_extensions(
             &mut validators,
         )?;
         for (name, definition) in &tools.definitions {
-            validate_extension_block(
+            validate_extension_block_metadata(
                 resolved,
                 AdapterExtensionPoint::ToolDefinition,
                 &format!("tools.definitions.{name}"),
@@ -3413,7 +4704,7 @@ pub(crate) fn validate_agent_config_extensions(
         }
     }
     if let Some(workflow) = &config.workflow {
-        validate_extension_block(
+        validate_extension_block_metadata(
             resolved,
             AdapterExtensionPoint::Workflow,
             "workflow",
@@ -3422,11 +4713,11 @@ pub(crate) fn validate_agent_config_extensions(
         )?;
     }
     if let Some(target) = target {
-        validate_extension_block(
+        validate_extension_block_metadata(
             resolved,
             AdapterExtensionPoint::WorkflowEntrypoint,
             "workflow.entrypoint",
-            &target.descriptor.target.workflow().entrypoint.extensions,
+            &target.target.workflow().entrypoint.extensions,
             &mut validators,
         )?;
     }
@@ -3528,88 +4819,70 @@ fn validate_extension_block(
     extensions: &BTreeMap<String, Value>,
     validators: &mut BTreeMap<AdapterExtensionPoint, jsonschema::Validator>,
 ) -> Result<()> {
+    validate_extension_block_metadata(&resolved.descriptor, point, path, extensions, validators)
+        .map_err(|error| extension_execution_error(error, Some(resolved)))
+}
+
+fn validate_extension_block_metadata(
+    resolved: &AdapterDescriptor,
+    point: AdapterExtensionPoint,
+    path: &str,
+    extensions: &BTreeMap<String, Value>,
+    validators: &mut BTreeMap<AdapterExtensionPoint, jsonschema::Validator>,
+) -> MetadataResult<()> {
     if extensions.is_empty() {
         return Ok(());
     }
     let validator = match validators.entry(point) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => {
-            let Some(schema) = resolved.descriptor.extension_schemas.get(&point) else {
-                return Err(FabricError::AdapterCompatibility {
-                    adapter_id: resolved.descriptor.adapter_id.clone(),
-                    field: path.to_string(),
-                    reason: format!(
-                        "the adapter descriptor does not declare an extension schema for {}",
-                        point.as_str()
-                    ),
-                });
+            let Some(schema) = resolved.extension_schemas.get(&point) else {
+                return Err(MetadataValidationError::Compatibility(
+                    AdapterCompatibilityIssue {
+                        adapter_id: resolved.adapter_id.clone(),
+                        field: path.to_string(),
+                        reason: format!(
+                            "the adapter descriptor does not declare an extension schema for {}",
+                            point.as_str()
+                        ),
+                    },
+                ));
             };
             let schema = Value::Object(schema.clone());
             let validator = jsonschema::validator_for(&schema).map_err(|error| {
-                FabricError::InvalidAdapterDescriptor {
-                    path: resolved.primary().path.clone(),
-                    message: format!(
-                        "extension_schemas.{} could not be compiled: {error}",
-                        point.as_str()
-                    ),
-                }
+                MetadataValidationError::AdapterSchema(format!(
+                    "extension_schemas.{} could not be compiled: {error}",
+                    point.as_str()
+                ))
             })?;
             entry.insert(validator)
         }
     };
     let value = serde_json::to_value(extensions).map_err(FabricError::SerializeJson)?;
     if let Some(error) = validator.iter_errors(&value).next() {
-        return Err(FabricError::InvalidAdapterExtension {
-            adapter_id: resolved.descriptor.adapter_id.clone(),
-            descriptor_source: resolved.primary().source,
-            descriptor_path: resolved.primary().path.clone(),
-            extension_path: schema_error_path(&error, path),
-            reason: schema_error_reason(&error, "adapter extension schema"),
-        });
+        return Err(MetadataValidationError::ExtensionSchema(
+            AdapterCompatibilityIssue {
+                adapter_id: resolved.adapter_id.clone(),
+                field: schema_error_path(&error, path),
+                reason: schema_error_reason(&error, "adapter extension schema"),
+            },
+        ));
     }
     Ok(())
 }
 
-fn invalid_harness_settings<T>(
-    resolved: &ResolvedAdapterDescriptor,
-    settings_path: String,
+fn invalid_workflow_metadata<T>(
+    target: &AdapterTargetDescriptor,
+    field: String,
     reason: impl Into<String>,
-) -> Result<T> {
-    Err(FabricError::InvalidHarnessSettings {
-        adapter_id: resolved.descriptor.adapter_id.clone(),
-        descriptor_source: resolved.primary().source,
-        descriptor_path: resolved.primary().path.clone(),
-        settings_path,
-        reason: reason.into(),
-    })
-}
-
-fn invalid_workflow<T>(
-    resolved: &ResolvedAdapterTargetDescriptor,
-    workflow_path: String,
-    reason: impl Into<String>,
-) -> Result<T> {
-    Err(FabricError::InvalidWorkflow {
-        adapter_id: resolved.descriptor.adapter_id.clone(),
-        descriptor_source: resolved.primary().source,
-        descriptor_path: resolved.primary().path.clone(),
-        workflow_path,
-        reason: reason.into(),
-    })
-}
-
-fn invalid_tool_definition<T>(
-    resolved: &ResolvedAdapterDescriptor,
-    definition_path: String,
-    reason: impl Into<String>,
-) -> Result<T> {
-    Err(FabricError::InvalidToolDefinition {
-        adapter_id: resolved.descriptor.adapter_id.clone(),
-        descriptor_source: resolved.primary().source,
-        descriptor_path: resolved.primary().path.clone(),
-        definition_path,
-        reason: reason.into(),
-    })
+) -> MetadataResult<T> {
+    Err(MetadataValidationError::Compatibility(
+        AdapterCompatibilityIssue {
+            adapter_id: target.adapter_id.clone(),
+            field,
+            reason: reason.into(),
+        },
+    ))
 }
 
 fn schema_error_path(error: &jsonschema::ValidationError<'_>, prefix: &str) -> String {
@@ -3663,7 +4936,7 @@ fn schema_error_reason(error: &jsonschema::ValidationError<'_>, schema_name: &st
         jsonschema::error::ValidationErrorKind::ExclusiveMinimum { .. } => {
             format!("must be greater than the minimum declared by the {schema_name}")
         }
-        _ => format!("does not satisfy the {schema_name} ({error})"),
+        _ => format!("does not satisfy the {schema_name}"),
     }
 }
 
@@ -3674,10 +4947,7 @@ fn validate_control_location(
     Ok(())
 }
 
-fn resolve_runtime_capabilities(
-    _config: &FabricConfig,
-    descriptor: Option<&AdapterDescriptor>,
-) -> RuntimeCapabilities {
+fn resolve_runtime_capabilities(descriptor: Option<&AdapterDescriptor>) -> RuntimeCapabilities {
     let implemented_runtime = descriptor.is_some_and(|descriptor| {
         matches!(
             descriptor.adapter_kind,
@@ -3688,6 +4958,7 @@ fn resolve_runtime_capabilities(
         .map(|descriptor| descriptor.capabilities.clone())
         .unwrap_or_default();
     RuntimeCapabilities {
+        session_resume: implemented_runtime && descriptor_capabilities.session_resume,
         service: implemented_runtime && descriptor_capabilities.service,
         streaming: implemented_runtime && descriptor_capabilities.streaming,
         updates: implemented_runtime && descriptor_capabilities.updates,
@@ -3745,11 +5016,19 @@ fn environment_path(environment: &EnvironmentConfig, base_dir: &Path, path: &Pat
 fn resolve_capability_plan(
     config: &FabricConfig,
     base_dir: &Path,
-    adapter_descriptor: Option<&ResolvedAdapterDescriptor>,
+    descriptor: Option<&ResolvedAdapterDescriptor>,
+) -> CapabilityPlan {
+    resolve_capability_plan_metadata(config, base_dir, descriptor.map(|r| &r.descriptor))
+}
+
+fn resolve_capability_plan_metadata(
+    config: &FabricConfig,
+    base_dir: &Path,
+    adapter_descriptor: Option<&AdapterDescriptor>,
 ) -> CapabilityPlan {
     let accepts = |field: AdapterConfigField| {
         adapter_descriptor
-            .map(|adapter| adapter.descriptor.config.accepts.contains(&field))
+            .map(|adapter| adapter.config.accepts.contains(&field))
             .unwrap_or(false)
     };
     let skill_paths: Vec<PathBuf> = config
@@ -3764,6 +5043,36 @@ fn resolve_capability_plan(
         })
         .unwrap_or_default();
     let skills_are_native = !skill_paths.is_empty() && accepts(AdapterConfigField::Skills);
+    let skill_directories: Option<Vec<SkillDirectory>> = config
+        .skills
+        .as_ref()
+        .and_then(|skills| skills.directories.as_ref())
+        .map(|directories| {
+            directories
+                .iter()
+                .map(|entry| entry.with_path(resolve_path(base_dir, entry.path())))
+                .collect()
+        });
+    let bundled_skills = config
+        .skills
+        .as_ref()
+        .and_then(|skills| skills.bundled.clone());
+    let skill_duplicates = config.skills.as_ref().and_then(|skills| skills.duplicates);
+    let skill_issues = config
+        .skills
+        .as_ref()
+        .map(|skills| skill_support_issues(skills, adapter_descriptor))
+        .unwrap_or_default();
+    let skill_issue = |field: &str| {
+        skill_issues
+            .iter()
+            .find(|(issue, _)| {
+                issue
+                    .strip_prefix(field)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+            })
+            .map(|(_, reason)| reason.clone())
+    };
     let mcp_servers: BTreeMap<String, McpServerPlan> = config
         .mcp
         .as_ref()
@@ -3880,6 +5189,60 @@ fn resolve_capability_plan(
         }
     }
 
+    // An empty `directories` list asks for no external skills, so it only
+    // reaches adapters that implement directory loading and never fails.
+    let empty_directories_supported = accepts(AdapterConfigField::Skills)
+        && adapter_descriptor
+            .and_then(|adapter| adapter.skills.as_ref())
+            .is_some_and(|skills| skills.directory_loading.is_some());
+    let directories_requested = skill_directories
+        .as_ref()
+        .is_some_and(|directories| !directories.is_empty() || empty_directories_supported);
+    for (requested, field, description) in [
+        (
+            directories_requested,
+            "skills.directories",
+            "structured skill directories",
+        ),
+        (
+            bundled_skills.is_some(),
+            "skills.bundled",
+            "bundled-skill selection",
+        ),
+        (
+            skill_duplicates.is_some(),
+            "skills.duplicates",
+            "skill duplicate policy",
+        ),
+    ] {
+        if !requested {
+            continue;
+        }
+        let issue = skill_issue(field);
+        let target = if issue.is_some() {
+            &mut unsupported
+        } else {
+            &mut native
+        };
+        match field {
+            "skills.directories" => target.skill_directories = skill_directories.clone(),
+            "skills.bundled" => target.bundled_skills = bundled_skills.clone(),
+            _ => target.skill_duplicates = skill_duplicates,
+        }
+        routes.push(CapabilityRoute {
+            kind: CapabilityKind::Skills,
+            name: field.to_string(),
+            target: if issue.is_some() {
+                CapabilityTarget::Unsupported
+            } else {
+                CapabilityTarget::HarnessNative
+            },
+            reason: issue.unwrap_or_else(|| {
+                format!("selected adapter declares support for the NeMo Fabric {description}")
+            }),
+        });
+    }
+
     for (name, server) in &mcp_servers {
         let filters_configured = server.allowed_tools.is_some() || !server.blocked_tools.is_empty();
         let can_map_native = accepts(AdapterConfigField::Mcp)
@@ -3926,6 +5289,9 @@ fn resolve_capability_plan(
         },
         tools_configured,
         skill_paths,
+        skill_directories,
+        bundled_skills,
+        skill_duplicates,
         mcp_servers,
         native,
         managed,
@@ -4077,6 +5443,9 @@ fn normalize_path(path: PathBuf) -> PathBuf {
 /// Resolved NeMo Fabric run plan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunPlan {
+    /// Native session to resume. Omission starts a fresh conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<crate::SessionRef>,
     /// Stable agent name.
     pub agent_name: String,
     /// Base directory used to resolve relative NeMo Fabric paths.
@@ -4110,6 +5479,9 @@ pub struct RunPlan {
 /// Lifecycle behavior implemented by a resolved runtime path.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeCapabilities {
+    /// Whether the adapter implements durable native session creation and resume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_resume: bool,
     /// Whether the selected runtime supports service lifecycle operations.
     #[serde(default)]
     pub service: bool,
@@ -4173,6 +5545,15 @@ pub struct CapabilityPlan {
     /// Resolved skill paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_paths: Vec<PathBuf>,
+    /// Structured skill entries with paths resolved against the base directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_directories: Option<Vec<SkillDirectory>>,
+    /// Bundled-skill selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_skills: Option<BundledSkills>,
+    /// Duplicate-name policy between `skill_directories` entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_duplicates: Option<SkillDuplicatePolicy>,
     /// MCP server exposure plan.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_servers: BTreeMap<String, McpServerPlan>,
@@ -4213,6 +5594,15 @@ pub struct CapabilityTargetPlan {
     /// Resolved skill paths for this target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_paths: Vec<PathBuf>,
+    /// Resolved structured skill entries for this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_directories: Option<Vec<SkillDirectory>>,
+    /// Bundled-skill selection for this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_skills: Option<BundledSkills>,
+    /// Duplicate-name policy for this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_duplicates: Option<SkillDuplicatePolicy>,
     /// MCP servers for this target.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_servers: BTreeMap<String, McpServerPlan>,
@@ -4238,8 +5628,9 @@ impl CapabilityRoute {
     pub(crate) fn config_field(&self) -> String {
         match self.kind {
             CapabilityKind::Mcp => format!("mcp.servers.{}", self.name),
-            CapabilityKind::Skills => "skills".to_string(),
-            CapabilityKind::Tools => self.name.clone(),
+            // `skills` for paths; `skills.directories`, `skills.bundled` or
+            // `skills.duplicates` for the structured fields.
+            CapabilityKind::Skills | CapabilityKind::Tools => self.name.clone(),
         }
     }
 }
@@ -4250,7 +5641,7 @@ impl CapabilityRoute {
 pub enum CapabilityKind {
     /// Tool config.
     Tools,
-    /// Skill paths.
+    /// Skills.
     Skills,
     /// MCP server.
     Mcp,
@@ -4331,6 +5722,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn session_resume_capability_comes_from_the_adapter_descriptor() {
+        for enabled in [None, Some(true), Some(false)] {
+            let mut config = typed_config("nvidia.fabric.hermes");
+            let settings = &mut config.harness.as_mut().unwrap().settings;
+            settings.insert(
+                "interfaces".into(),
+                serde_json::json!({"api": {"port": 8642}}),
+            );
+            if let Some(enabled) = enabled {
+                settings.insert("sdk".into(), serde_json::json!({"enabled": enabled}));
+            }
+            assert!(
+                resolve_run_plan_from_config(config, ResolveContext::new(repository_root()))
+                    .expect("resolve Hermes configuration")
+                    .capabilities
+                    .session_resume,
+            );
+        }
+    }
+
+    #[test]
     fn agent_config_round_trips_explicit_extensions() {
         let config: AgentConfig = serde_json::from_value(serde_json::json!({
             "extensions": {
@@ -4376,8 +5788,13 @@ mod tests {
             local_paths: vec![PathBuf::from("/task-only/nonexistent-descriptor")],
             ..Default::default()
         });
-        let inspection =
-            inspect_adapter_config(config.clone(), &path, None).expect("host inspection");
+        let inspection = inspect_adapter_config(
+            config.clone(),
+            &load_adapter_descriptor(&path).expect("descriptor"),
+            None,
+            true,
+        )
+        .expect("host inspection");
         assert_eq!(
             inspection.descriptor,
             load_adapter_descriptor(&path).expect("descriptor")
@@ -4392,9 +5809,28 @@ mod tests {
             .expect("harness")
             .settings
             .insert("not_a_supported_setting".to_string(), Value::Bool(true));
-        assert!(inspect_adapter_config(config, &path, None).is_err());
+        assert!(
+            inspect_adapter_config(
+                config,
+                &load_adapter_descriptor(&path).expect("descriptor"),
+                None,
+                true
+            )
+            .expect("valid incompatible settings")
+            .issues
+            .iter()
+            .any(|issue| issue.field.starts_with("harness.settings"))
+        );
         let mismatch = typed_config("nvidia.fabric.codex");
-        assert!(inspect_adapter_config(mismatch, &path, None).is_err());
+        assert!(
+            inspect_adapter_config(
+                mismatch,
+                &load_adapter_descriptor(&path).expect("descriptor"),
+                None,
+                true
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -4413,15 +5849,25 @@ mod tests {
             local_paths: vec![PathBuf::from("/task-only/nonexistent-descriptors")],
             ..Default::default()
         });
-        let inspection = inspect_adapter_config(config.clone(), &adapter_path, Some(&target_path))
-            .expect("supplied metadata validates without discovery");
+        let inspection = inspect_adapter_config(
+            config.clone(),
+            &load_adapter_descriptor(&adapter_path).expect("descriptor"),
+            Some(&load_adapter_target_descriptor(&target_path).expect("target")),
+            true,
+        )
+        .expect("supplied metadata validates without discovery");
         assert_eq!(inspection.target_descriptor, Some(target));
         let value = serde_json::to_value(inspection).expect("inspection JSON");
         assert!(value.get("adapter_target_descriptor").is_none());
         assert!(value.get("config").is_none());
         config.harness = None;
-        inspect_adapter_config(config, &adapter_path, Some(&target_path))
-            .expect("workflow alone selects the supplied adapter");
+        inspect_adapter_config(
+            config,
+            &load_adapter_descriptor(&adapter_path).expect("descriptor"),
+            Some(&load_adapter_target_descriptor(&target_path).expect("target")),
+            true,
+        )
+        .expect("workflow alone selects the supplied adapter");
     }
 
     #[test]
@@ -4430,23 +5876,58 @@ mod tests {
         let target_path =
             repository_adapter_dir().join("python/nooa/targets/coding-agent.fabric-target.json");
         let mut config = typed_config("nvidia.fabric.nooa");
-        assert!(inspect_adapter_config(config.clone(), &adapter_path, Some(&target_path)).is_err());
+        assert!(
+            inspect_adapter_config(
+                config.clone(),
+                &load_adapter_descriptor(&adapter_path).expect("descriptor"),
+                Some(&load_adapter_target_descriptor(&target_path).expect("target")),
+                true
+            )
+            .is_err()
+        );
         config.workflow = Some(WorkflowConfig {
             target_id: "nvidia.nooa.coding-agent".to_string(),
             settings: serde_json::Map::new(),
             extensions: BTreeMap::new(),
         });
-        assert!(inspect_adapter_config(config.clone(), &adapter_path, None).is_err());
+        assert!(
+            inspect_adapter_config(
+                config.clone(),
+                &load_adapter_descriptor(&adapter_path).expect("descriptor"),
+                None,
+                true
+            )
+            .is_err()
+        );
         let mut wrong_target = config.clone();
         wrong_target.workflow.as_mut().expect("workflow").target_id = "wrong.target".to_string();
-        assert!(inspect_adapter_config(wrong_target, &adapter_path, Some(&target_path)).is_err());
+        assert!(
+            inspect_adapter_config(
+                wrong_target,
+                &load_adapter_descriptor(&adapter_path).expect("descriptor"),
+                Some(&load_adapter_target_descriptor(&target_path).expect("target")),
+                true
+            )
+            .is_err()
+        );
         config
             .workflow
             .as_mut()
             .expect("workflow")
             .settings
             .insert("unsupported".to_string(), Value::Bool(true));
-        assert!(inspect_adapter_config(config, &adapter_path, Some(&target_path)).is_err());
+        assert!(
+            inspect_adapter_config(
+                config,
+                &load_adapter_descriptor(&adapter_path).expect("descriptor"),
+                Some(&load_adapter_target_descriptor(&target_path).expect("target")),
+                true
+            )
+            .expect("valid incompatible settings")
+            .issues
+            .iter()
+            .any(|issue| issue.field.starts_with("workflow.settings"))
+        );
         let mut wrong_adapter = typed_config("nvidia.fabric.hermes");
         wrong_adapter.workflow = Some(WorkflowConfig {
             target_id: "nvidia.nooa.coding-agent".to_string(),
@@ -4454,7 +5935,15 @@ mod tests {
             extensions: BTreeMap::new(),
         });
         let hermes_path = repository_adapter_dir().join("python/hermes/hermes.fabric-adapter.json");
-        assert!(inspect_adapter_config(wrong_adapter, &hermes_path, Some(&target_path)).is_err());
+        assert!(
+            inspect_adapter_config(
+                wrong_adapter,
+                &load_adapter_descriptor(&hermes_path).expect("descriptor"),
+                Some(&load_adapter_target_descriptor(&target_path).expect("target")),
+                true
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -4464,34 +5953,270 @@ mod tests {
             repository_adapter_dir().join("python/nooa/targets/coding-agent.fabric-target.json");
         let mut descriptor = load_adapter_descriptor(original).expect("adapter metadata");
         descriptor.target_types.clear();
-        let path = std::env::temp_dir().join(format!(
-            "fabric-inspection-{}-{}.fabric-adapter.json",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&descriptor).expect("metadata JSON"),
-        )
-        .expect("write metadata");
         let mut config = typed_config("nvidia.fabric.nooa");
         config.workflow = Some(WorkflowConfig {
             target_id: "nvidia.nooa.coding-agent".to_string(),
             settings: serde_json::Map::new(),
             extensions: BTreeMap::new(),
         });
-        let result = inspect_adapter_config(config, &path, Some(&target_path));
-        std::fs::remove_file(&path).expect("remove metadata");
-        assert!(matches!(
-            result,
-            Err(FabricError::AdapterDescriptorUnsupported {
-                field: "target_types",
-                ..
-            })
+        let result = inspect_adapter_config(
+            config,
+            &descriptor,
+            Some(&load_adapter_target_descriptor(&target_path).expect("target")),
+            true,
+        );
+        let report = result.expect("unsupported target type is a compatibility issue");
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.field == "workflow.target_id")
+        );
+        assert!(report.telemetry_plan.is_none());
+    }
+
+    #[test]
+    fn host_inspection_aggregates_independent_issues_and_rejects_malformed_metadata() {
+        let config: FabricConfig = serde_json::from_value(serde_json::json!({
+            "schema_version": "fabric.agent/v1alpha1",
+            "metadata": {"name": "inspection"},
+            "runtime": {},
+            "harness": {"adapter_id": "example.custom"},
+            "models": {"default": {"provider": "openai", "model": "private-model", "temperature": 0.5}},
+            "tools": {"enabled": ["private-tool"]},
+            "mcp": {"servers": {"tools": {"transport": "stdio", "url": "private-command", "exposure": "harness_native"}}}
+        }))
+        .expect("config");
+        let mut descriptor: AdapterDescriptor = serde_json::from_value(serde_json::json!({
+            "contract_version": ADAPTER_CONTRACT_VERSION,
+            "adapter_id": "example.custom",
+            "adapter_kind": "python",
+            "runner": {"module": "not_installed.adapter"},
+            "config": {"accepts": ["models"]}
+        }))
+        .expect("descriptor");
+        let report =
+            inspect_adapter_config(config.clone(), &descriptor, None, true).expect("diagnostics");
+        let fields: Vec<_> = report
+            .issues
+            .iter()
+            .map(|issue| issue.field.as_str())
+            .collect();
+        assert!(fields.contains(&"models.default.temperature"));
+        assert!(fields.contains(&"tools.enabled"));
+        assert!(fields.iter().any(|field| field.starts_with("mcp.servers.")));
+        assert!(fields.windows(2).all(|pair| pair[0] <= pair[1]));
+        let serialized = serde_json::to_string(&report.issues).expect("issues JSON");
+        for private in ["private-model", "private-tool", "private-command"] {
+            assert!(!serialized.contains(private));
+        }
+        descriptor.model_schema = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "invalid"
+            }))
+            .expect("schema map"),
+        );
+        assert!(inspect_adapter_config(config.clone(), &descriptor, None, true).is_err());
+    }
+
+    #[test]
+    fn supplied_skill_metadata_uses_the_deserialization_contract() {
+        let original = load_adapter_descriptor(
+            repository_adapter_dir().join("python/hermes/hermes.fabric-adapter.json"),
+        )
+        .expect("descriptor");
+        let config = typed_config("nvidia.fabric.hermes");
+        assert!(
+            inspect_adapter_config(config.clone(), &original, None, true)
+                .expect("valid metadata")
+                .issues
+                .is_empty()
+        );
+        for invalid in [
+            "skill_file",
+            "empty_entries",
+            "duplicate_entries",
+            "zero_depth",
+            "required_fields",
+            "empty_policies",
+            "native_policy",
+        ] {
+            let mut descriptor = original.clone();
+            let skills = descriptor.skills.as_mut().expect("skills");
+            let loading = skills.directory_loading.as_mut().expect("loading");
+            match invalid {
+                "skill_file" => loading.skill_file = "OTHER.md".to_string(),
+                "empty_entries" => loading.supported_entries.clear(),
+                "duplicate_entries" => loading.supported_entries.push(loading.supported_entries[0]),
+                "zero_depth" => {
+                    loading.discovery.depth_limit = SkillDepthLimit::Fixed { levels: 0 }
+                }
+                "required_fields" => {
+                    loading.parsing.required_frontmatter_fields = vec![" ".to_string()]
+                }
+                "empty_policies" => skills
+                    .duplicates
+                    .as_mut()
+                    .expect("duplicates")
+                    .supported_policies
+                    .clear(),
+                "native_policy" => {
+                    skills.duplicates.as_mut().expect("duplicates").native = Some(" ".to_string())
+                }
+                _ => unreachable!(),
+            }
+            let wire = serde_json::to_value(&descriptor).expect("metadata JSON");
+            assert!(
+                serde_json::from_value::<AdapterDescriptor>(wire).is_err(),
+                "{invalid}"
+            );
+            assert!(
+                inspect_adapter_config(config.clone(), &descriptor, None, true).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_inspection_reports_relay_atif_and_rejects_malformed_input() {
+        let mut descriptor = load_adapter_descriptor(
+            repository_adapter_dir().join("python/hermes/hermes.fabric-adapter.json"),
+        )
+        .expect("descriptor");
+        descriptor
+            .telemetry
+            .providers
+            .get_mut(&TelemetryProvider::Relay)
+            .expect("Relay")
+            .outputs
+            .clear();
+        let mut config = typed_config("nvidia.fabric.hermes");
+        config.telemetry = Some(
+            serde_json::from_value(serde_json::json!({"providers": {"relay": {}}}))
+                .expect("telemetry"),
+        );
+        config.relay = Some(
+            serde_json::from_value(
+                serde_json::json!({"observability": {"atif": {"enabled": true}}}),
+            )
+            .expect("Relay"),
+        );
+        let report =
+            inspect_adapter_config(config.clone(), &descriptor, None, true).expect("diagnostics");
+        assert!(report.issues.iter().any(
+            |issue| issue.field == "telemetry.providers.relay" && issue.reason.contains("ATIF")
         ));
+        assert!(report.telemetry_plan.is_none());
+        assert!(
+            matches!(inspect_adapter_config(config.clone(), &descriptor, None, false), Err(FabricError::AdapterCompatibility { field, .. }) if field == "telemetry.providers.relay")
+        );
+        config.relay = Some(serde_json::from_value(serde_json::json!({"components": [{"kind": "observability", "config": {"atif": {"enabled": "private-invalid-value"}}}]})).expect("generic Relay"));
+        config.tools = Some(
+            serde_json::from_value(serde_json::json!({"enabled": ["private-tool"]}))
+                .expect("tools"),
+        );
+        descriptor
+            .config
+            .accepts
+            .retain(|field| *field != AdapterConfigField::EnabledTools);
+        for diagnostics in [false, true] {
+            let error = inspect_adapter_config(config.clone(), &descriptor, None, diagnostics)
+                .expect_err("malformed ATIF");
+            assert!(
+                matches!(&error, FabricError::InvalidConfig { field, .. } if field == "relay.components.0.config.atif.enabled")
+            );
+            assert!(!error.to_string().contains("private-invalid-value"));
+        }
+    }
+
+    #[test]
+    fn startup_metadata_schema_errors_keep_real_descriptor_paths() {
+        let descriptor = load_adapter_descriptor(
+            repository_adapter_dir().join("python/hermes/hermes.fabric-adapter.json"),
+        )
+        .expect("descriptor");
+        let adapter_path = PathBuf::from("/host/adapters/hermes.fabric-adapter.json");
+        let provenance = vec![DescriptorProvenance {
+            source: DescriptorSource::ExplicitLocal,
+            path: adapter_path.clone(),
+            root: PathBuf::from("/host/adapters"),
+        }];
+        let invalid_schema = serde_json::json!({"type": "invalid"})
+            .as_object()
+            .expect("schema")
+            .clone();
+        for category in ["settings", "tools", "extensions"] {
+            let mut resolved = ResolvedAdapterDescriptor {
+                descriptor: descriptor.clone(),
+                provenance: provenance.clone(),
+            };
+            let mut config = typed_config("nvidia.fabric.hermes");
+            let result = match category {
+                "settings" => {
+                    resolved.descriptor.settings_schema = Some(invalid_schema.clone());
+                    validate_harness_settings(&config, Some(&resolved))
+                }
+                "tools" => {
+                    resolved.descriptor.tool_definition_schema = Some(invalid_schema.clone());
+                    config.tools = Some(serde_json::from_value(serde_json::json!({"definitions": {"a": {"kind": "function", "ref": "a"}}})).expect("tools"));
+                    validate_tool_definitions(&config, Some(&resolved))
+                }
+                _ => {
+                    resolved
+                        .descriptor
+                        .extension_schemas
+                        .insert(AdapterExtensionPoint::AgentConfig, invalid_schema.clone());
+                    config.extensions.insert("a".to_string(), Value::Bool(true));
+                    validate_agent_config_extensions(&config, Some(&resolved), None)
+                }
+            };
+            assert!(
+                matches!(result, Err(FabricError::InvalidAdapterDescriptor { path, .. }) if path == adapter_path),
+                "{category}"
+            );
+        }
+        let mut target = load_adapter_target_descriptor(
+            repository_adapter_dir().join("python/nooa/targets/coding-agent.fabric-target.json"),
+        )
+        .expect("target");
+        let AdapterTarget::Workflow(spec) = &mut target.target;
+        spec.settings_schema = Some(invalid_schema);
+        let target_path = PathBuf::from("/host/targets/coding-agent.fabric-target.json");
+        let resolved = ResolvedAdapterTargetDescriptor {
+            descriptor: target,
+            provenance: vec![DescriptorProvenance {
+                source: DescriptorSource::ExplicitLocal,
+                path: target_path.clone(),
+                root: PathBuf::from("/host/targets"),
+            }],
+        };
+        let mut config = typed_config("nvidia.fabric.nooa");
+        config.workflow = Some(
+            serde_json::from_value(serde_json::json!({"target_id": "nvidia.nooa.coding-agent"}))
+                .expect("workflow"),
+        );
+        assert!(
+            matches!(validate_workflow(&config, Some(&resolved)), Err(FabricError::InvalidAdapterTargetDescriptor { path, .. }) if path == target_path)
+        );
+    }
+
+    #[test]
+    fn instruction_mode_diagnostics_do_not_echo_the_requested_mode() {
+        let mut descriptor = load_adapter_descriptor(
+            repository_adapter_dir().join("python/hermes/hermes.fabric-adapter.json"),
+        )
+        .expect("descriptor");
+        descriptor.config.system_instruction_modes = Some(vec![InstructionMode::Replace]);
+        let mut config = typed_config("nvidia.fabric.hermes");
+        config.instructions = Some(serde_json::from_value(serde_json::json!({"system": {"content": "private instructions", "mode": "append"}})).expect("instructions"));
+        let report = inspect_adapter_config(config, &descriptor, None, true).expect("report");
+        let issue = report
+            .issues
+            .iter()
+            .find(|issue| issue.field == "instructions.system.mode")
+            .expect("mode issue");
+        assert!(!issue.reason.contains("append"));
+        assert!(issue.reason.contains("replace"));
     }
 
     fn typed_config(adapter_id: &str) -> FabricConfig {
@@ -4510,6 +6235,87 @@ mod tests {
             "skills": {"paths": ["skills/review"]}
         }))
         .expect("typed config")
+    }
+
+    #[test]
+    fn transport_budgets_saturate_at_the_platform_ceiling() {
+        let limits = ResponseLimits {
+            max_response_bytes: u32::MAX,
+            max_artifact_bytes: u32::MAX,
+            ..Default::default()
+        };
+        let response = u128::from(u32::MAX) * 6 + 1024 * 1024;
+        let artifact = u128::from(u32::MAX) * 8 + response;
+        assert_eq!(
+            limits.response_transport_bytes(),
+            response.min(usize::MAX as u128) as usize
+        );
+        assert_eq!(
+            limits.artifact_transport_bytes(),
+            artifact.min(usize::MAX as u128) as usize
+        );
+    }
+
+    #[test]
+    fn response_transport_budget_matches_the_shared_python_fixture() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/response-transport-limits.json"
+        ))
+        .unwrap();
+        for case in cases {
+            let limits = ResponseLimits {
+                max_response_bytes: case["max_response_bytes"].as_u64().unwrap() as u32,
+                ..Default::default()
+            };
+            assert_eq!(
+                limits.response_transport_bytes() as u128,
+                u128::from(case["transport_bytes"].as_u64().unwrap()).min(usize::MAX as u128)
+            );
+        }
+    }
+
+    #[test]
+    fn response_limit_defaults_validation_and_unknown_fields() {
+        let limits: ResponseLimits =
+            serde_json::from_value(serde_json::json!({"max_response_bytes": 8})).unwrap();
+        assert_eq!(limits.max_response_bytes, 8);
+        assert_eq!(limits.max_artifact_files, 16);
+        assert_eq!(limits.max_artifact_bytes, 2 * 1024 * 1024);
+        assert_eq!(limits.max_artifact_file_bytes, 1024 * 1024);
+        assert!(
+            serde_json::from_value::<ResponseLimits>(serde_json::json!({"max_response_byte": 8}))
+                .is_err()
+        );
+        for field in [
+            "max_response_bytes",
+            "max_artifact_bytes",
+            "max_artifact_files",
+            "max_artifact_file_bytes",
+        ] {
+            for value in [
+                serde_json::json!(0),
+                serde_json::json!(-1),
+                serde_json::json!(1.5),
+                serde_json::json!(true),
+                serde_json::json!("12"),
+                Value::Null,
+            ] {
+                let mut config = typed_config("test.host");
+                let value = serde_json::from_value(serde_json::json!({field: value}));
+                match value {
+                    Err(_) => {}
+                    Ok(limits) => {
+                        config.runtime.response_limits = Some(limits);
+                        let error = validate_config(&config).expect_err("invalid limit");
+                        assert!(
+                            error
+                                .to_string()
+                                .contains(&format!("runtime.response_limits.{field}"))
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn config_with_model(adapter_id: &str, provider: &str) -> FabricConfig {
@@ -5487,7 +7293,7 @@ mod tests {
 
     #[test]
     fn mcp_service_account_authentication_requires_adapter_support() {
-        let mut config = typed_config("nvidia.fabric.langchain.deepagents");
+        let mut config = typed_config("nvidia.fabric.codex");
         config.skills = None;
         config.mcp = Some(McpConfig {
             servers: BTreeMap::from([(
@@ -5512,7 +7318,7 @@ mod tests {
         });
 
         let error = resolve_run_plan_from_config(config, ResolveContext::new(repository_root()))
-            .expect_err("Deep Agents does not support service-account MCP authentication");
+            .expect_err("Codex does not support service-account MCP authentication");
 
         assert!(matches!(
             error,
@@ -5520,7 +7326,7 @@ mod tests {
                 adapter_id,
                 field,
                 ..
-            } if adapter_id == "nvidia.fabric.langchain.deepagents"
+            } if adapter_id == "nvidia.fabric.codex"
                 && field == "mcp.servers.automation.authentication"
         ));
     }
@@ -6082,6 +7888,80 @@ mod tests {
         assert!(issues.iter().any(|issue| {
             issue.adapter_id == "nvidia.fabric.claude" && issue.field == "models.review.base_url"
         }));
+    }
+
+    #[test]
+    fn cline_rejects_openai_provider_alias_before_planning() {
+        let mut config = config_with_model("nvidia.fabric.cline", "openai");
+        config.models.get_mut("default").unwrap().api_key_env = Some("TEST_API_KEY".into());
+        let error =
+            resolve_run_plan_from_config(config, ResolveContext::new("/tmp/fabric-cline-provider"))
+                .expect_err("Cline uses openai-native, not the openai provider alias");
+        assert!(
+            matches!(error, FabricError::AdapterCompatibility { field, .. } if field == "models.default.provider")
+        );
+    }
+
+    #[test]
+    fn nooa_requires_a_workflow_before_planning() {
+        let error = resolve_run_plan_from_config(
+            typed_config("nvidia.fabric.nooa"),
+            ResolveContext::new("/tmp/fabric-workflow-required"),
+        )
+        .expect_err("NOOA needs a registered workflow before installation");
+        assert!(matches!(
+            error,
+            FabricError::AdapterCompatibility { field, .. } if field == "workflow"
+        ));
+    }
+
+    #[test]
+    fn deepagents_local_shell_requires_explicit_tool_policy_before_planning() {
+        for tools in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"blocked": ["read_file"]}),
+        ] {
+            let mut config = typed_config("nvidia.fabric.langchain.deepagents");
+            config.harness.as_mut().unwrap().settings = serde_json::from_value(
+                serde_json::json!({"deepagents": {"backend": {"type": "local_shell"}}}),
+            )
+            .unwrap();
+            config.tools = serde_json::from_value(tools).unwrap();
+            let error = resolve_run_plan_from_config(
+                config,
+                ResolveContext::new("/tmp/fabric-local-shell-policy"),
+            )
+            .expect_err("local shell policy must be explicit before installation");
+            assert!(matches!(error, FabricError::AdapterCompatibility { .. }));
+        }
+    }
+
+    #[test]
+    fn deepagents_local_shell_preserves_intentional_tool_policy() {
+        for tools in [
+            serde_json::json!({"enabled": []}),
+            serde_json::json!({"enabled": ["execute", "read_file"]}),
+            serde_json::json!({"blocked": ["execute"]}),
+        ] {
+            let mut config = typed_config("nvidia.fabric.langchain.deepagents");
+            config.harness.as_mut().unwrap().settings = serde_json::from_value(
+                serde_json::json!({"deepagents": {"backend": {"type": "local_shell"}}}),
+            )
+            .unwrap();
+            config.tools = Some(serde_json::from_value(tools).unwrap());
+            let expected = config.tools.clone();
+            let plan = resolve_run_plan_from_config(
+                config,
+                ResolveContext::new("/tmp/fabric-local-shell-policy"),
+            )
+            .expect("an intentional tool policy is accepted");
+            assert_eq!(plan.config.tools, expected);
+            let projected = plan.agent_config.tools.expect("projected policy");
+            let expected = expected.expect("configured policy");
+            assert_eq!(projected.enabled, expected.enabled);
+            assert_eq!(projected.blocked, expected.blocked);
+        }
     }
 
     #[test]
@@ -7070,6 +8950,7 @@ mod tests {
         let path = repository_root().join("adapters/python/claude/claude.fabric-adapter.json");
         let mut descriptor = load_adapter_descriptor(&path).expect("Claude descriptor");
         let request = AgentRunRequest {
+            acknowledge_recovery: false,
             input: serde_json::json!("review"),
             relay_session_root: None,
             context: BTreeMap::new(),
@@ -7680,5 +9561,1073 @@ mod tests {
                 matches!(error, FabricError::InvalidConfig {field, ..} if field == "environment.workspace")
             );
         }
+    }
+
+    // Structured skills: `directories`, `bundled` and `duplicates`.
+
+    fn config_with_skills(skills: Value) -> FabricConfig {
+        let mut config = typed_config("nvidia.fabric.hermes");
+        config.skills = Some(serde_json::from_value(skills).expect("typed skills config"));
+        config
+    }
+
+    fn full_skills_support() -> AdapterSkillsSupport {
+        serde_json::from_value(serde_json::json!({
+            "directory_loading": {
+                "supported_entries": ["skill", "folder"],
+                "skill_file": "SKILL.md",
+                "discovery": {
+                    "traversal": "recursive",
+                    "nested_skills": "include",
+                    "depth_limit": {"kind": "no_fixed_limit"}
+                },
+                "parsing": {
+                    "required_frontmatter_fields": [],
+                    "name_fallback": "directory_name",
+                    "frontmatter_errors": "recover_key_value"
+                }
+            },
+            "bundled": {
+                "default": "enabled",
+                "supports_enable": true,
+                "supports_disable": true,
+                "supports_include": true,
+                "supports_exclude": true
+            },
+            "duplicates": {
+                "supported_policies": ["reject", "first_wins", "last_wins"]
+            }
+        }))
+        .expect("full skills support")
+    }
+
+    fn hermes_with_skills(skills: Option<AdapterSkillsSupport>) -> ResolvedAdapterDescriptor {
+        let path = repository_root().join("adapters/python/hermes/hermes.fabric-adapter.json");
+        let mut descriptor = load_adapter_descriptor(&path).expect("Hermes descriptor");
+        assert!(
+            descriptor
+                .config
+                .accepts
+                .contains(&AdapterConfigField::Skills)
+        );
+        descriptor.skills = skills;
+        resolved_adapter(path, descriptor)
+    }
+
+    fn plan_with(
+        config: FabricConfig,
+        adapter: ResolvedAdapterDescriptor,
+        enforce_compatibility: bool,
+    ) -> Result<RunPlan> {
+        resolve_selected_descriptors(
+            config,
+            PathBuf::from("/tmp/fabric-skills"),
+            Some(adapter),
+            None,
+            enforce_compatibility,
+        )
+    }
+
+    fn compatibility_field(error: FabricError) -> (String, String) {
+        match error {
+            FabricError::AdapterCompatibility { field, reason, .. } => (field, reason),
+            other => panic!("expected an adapter compatibility error, found {other:?}"),
+        }
+    }
+
+    fn invalid_config_field(error: FabricError) -> (String, String) {
+        match error {
+            FabricError::InvalidConfig { field, reason } => (field, reason),
+            other => panic!("expected an invalid config error, found {other:?}"),
+        }
+    }
+
+    #[test]
+    fn skill_config_round_trips_structured_fields_without_leaking_into_extensions() {
+        let value = serde_json::json!({
+            "directories": [
+                {"skill": "skills/review"},
+                {"folder": "/sandbox/team-skills"}
+            ],
+            "bundled": {"enabled": true, "include": []},
+            "duplicates": "last_wins",
+            "profile": {"mode": "strict"}
+        });
+        let skills: SkillConfig = serde_json::from_value(value.clone()).expect("skills config");
+
+        assert_eq!(
+            skills.directories,
+            Some(vec![
+                SkillDirectory::Skill(PathBuf::from("skills/review")),
+                SkillDirectory::Folder(PathBuf::from("/sandbox/team-skills")),
+            ])
+        );
+        assert_eq!(
+            skills.bundled,
+            Some(BundledSkills {
+                enabled: true,
+                include: Some(Vec::new()),
+                exclude: None,
+            })
+        );
+        assert_eq!(skills.duplicates, Some(SkillDuplicatePolicy::LastWins));
+        assert_eq!(
+            skills.extensions.keys().collect::<Vec<_>>(),
+            vec!["profile"],
+            "named skill fields must not leak into extensions"
+        );
+        assert_eq!(serde_json::to_value(&skills).expect("skills JSON"), value);
+
+        let defaults: SkillConfig = serde_json::from_value(serde_json::json!({
+            "directories": null,
+            "bundled": {},
+            "duplicates": null
+        }))
+        .expect("null structured fields");
+        assert_eq!(defaults.directories, None);
+        assert_eq!(defaults.duplicates, None);
+        assert_eq!(defaults.bundled, Some(BundledSkills::default()));
+        assert!(defaults.extensions.is_empty());
+        assert_eq!(
+            serde_json::to_value(&defaults).expect("defaults JSON"),
+            serde_json::json!({"bundled": {"enabled": true}})
+        );
+        let error = serde_json::from_value::<SkillConfig>(serde_json::json!({
+            "bundled": {"exlude": ["a"]}
+        }))
+        .expect_err("bundled fields are closed");
+        assert!(
+            error.to_string().contains("unknown field `exlude`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn skill_directory_entries_need_exactly_one_string_path() {
+        for (entry, expected) in [
+            (
+                serde_json::json!({"skill": "/a", "folder": "/b"}),
+                "skills.directories[1]: must contain exactly one of `skill` or `folder`, found both",
+            ),
+            (
+                serde_json::json!({}),
+                "skills.directories[1]: must contain exactly one of `skill` or `folder`, found neither",
+            ),
+            (
+                serde_json::json!({"path": "/a"}),
+                "skills.directories[1]: unknown key `path`; expected exactly one of `skill` or `folder`",
+            ),
+            (
+                serde_json::json!({"skill": "/a", "extra": true}),
+                "skills.directories[1]: unknown key `extra`; expected exactly one of `skill` or `folder`",
+            ),
+            (
+                serde_json::json!({"skill": 3}),
+                "skills.directories[1].skill: must be a string path",
+            ),
+            (
+                serde_json::json!({"folder": null}),
+                "skills.directories[1]: must contain exactly one of `skill` or `folder`, found neither",
+            ),
+            (
+                serde_json::json!({"skill": null, "folder": null}),
+                "skills.directories[1]: must contain exactly one of `skill` or `folder`, found neither",
+            ),
+            (
+                serde_json::json!({"skill": "/a", "path": null}),
+                "skills.directories[1]: unknown key `path`; expected exactly one of `skill` or `folder`",
+            ),
+            (
+                serde_json::json!({"skill": ""}),
+                "skills.directories[1].skill: must be a non-empty path",
+            ),
+            (
+                serde_json::json!({"folder": " \t"}),
+                "skills.directories[1].folder: must be a non-empty path",
+            ),
+            (
+                serde_json::json!("/a"),
+                "skills.directories[1]: must be an object with exactly one of `skill` or `folder`",
+            ),
+        ] {
+            let mut value =
+                serde_json::to_value(typed_config("nvidia.fabric.hermes")).expect("config JSON");
+            value["skills"] = serde_json::json!({
+                "directories": [{"folder": "/ok"}, entry]
+            });
+            let error =
+                serde_json::from_value::<FabricConfig>(value).expect_err("invalid entry must fail");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+
+        let error = serde_json::from_value::<SkillConfig>(serde_json::json!({
+            "directories": {"skill": "/a"}
+        }))
+        .expect_err("directories must be a list");
+        assert!(
+            error
+                .to_string()
+                .contains("skills.directories: must be a list of skill directory entries"),
+            "{error}"
+        );
+
+        let error = serde_json::from_value::<AgentSkillConfig>(serde_json::json!({
+            "directories": [{"skill": "/a", "folder": "/b"}]
+        }))
+        .expect_err("southbound entries are checked too");
+        assert!(
+            error
+                .to_string()
+                .contains("agent_config.skills.directories[0]: must contain exactly one"),
+            "{error}"
+        );
+        let single = serde_json::from_value::<SkillDirectory>(serde_json::json!({"folder": "/a"}))
+            .expect("one entry");
+        assert_eq!(single.kind(), SkillDirectoryKind::Folder);
+        assert_eq!(single.path(), Path::new("/a"));
+
+        // A key set to null is absent, northbound and southbound, as in the
+        // Python bindings.
+        for entry in [
+            serde_json::json!({"skill": "/a", "folder": null}),
+            serde_json::json!({"folder": null, "skill": "/a"}),
+        ] {
+            let parsed = serde_json::from_value::<SkillDirectory>(entry.clone())
+                .unwrap_or_else(|error| panic!("{entry}: {error}"));
+            assert_eq!(parsed, SkillDirectory::Skill(PathBuf::from("/a")));
+            assert_eq!(
+                serde_json::to_value(&parsed).expect("entry JSON"),
+                serde_json::json!({"skill": "/a"})
+            );
+            let skills = serde_json::from_value::<SkillConfig>(
+                serde_json::json!({"directories": [entry.clone()]}),
+            )
+            .expect("config entry");
+            assert_eq!(skills.directories, Some(vec![parsed.clone()]));
+            let agent = serde_json::from_value::<AgentSkillConfig>(
+                serde_json::json!({"directories": [entry]}),
+            )
+            .expect("agent entry");
+            assert_eq!(agent.directories, Some(vec![parsed]));
+        }
+    }
+
+    #[test]
+    fn skill_config_validation_names_the_failing_field() {
+        for (skills, field, reason) in [
+            (
+                serde_json::json!({"paths": ["skills/review"], "directories": []}),
+                "skills.directories",
+                "cannot be combined with skills.paths",
+            ),
+            (
+                serde_json::json!({"duplicates": "reject"}),
+                "skills.duplicates",
+                "requires skills.directories",
+            ),
+            (
+                serde_json::json!({"paths": ["skills/review"], "duplicates": "first_wins"}),
+                "skills.duplicates",
+                "requires skills.directories",
+            ),
+            (
+                serde_json::json!({"bundled": {"include": [], "exclude": []}}),
+                "skills.bundled",
+                "set at most one of include or exclude",
+            ),
+            (
+                serde_json::json!({"bundled": {"enabled": false, "include": ["a"]}}),
+                "skills.bundled.include",
+                "cannot be set when skills.bundled.enabled is false",
+            ),
+            (
+                serde_json::json!({"bundled": {"enabled": false, "exclude": []}}),
+                "skills.bundled.exclude",
+                "cannot be set when skills.bundled.enabled is false",
+            ),
+            (
+                serde_json::json!({"bundled": {"include": ["a", " "]}}),
+                "skills.bundled.include",
+                "entries must be non-empty strings",
+            ),
+            (
+                serde_json::json!({"bundled": {"exclude": [""]}}),
+                "skills.bundled.exclude",
+                "entries must be non-empty strings",
+            ),
+        ] {
+            let error = validate_config(&config_with_skills(skills.clone()))
+                .expect_err("invalid skills config must fail");
+            let (actual_field, actual_reason) = invalid_config_field(error);
+            assert_eq!(actual_field, field, "{skills}");
+            assert!(actual_reason.contains(reason), "{actual_reason}");
+        }
+
+        for skills in [
+            serde_json::json!({"paths": [], "directories": [{"skill": "a"}]}),
+            serde_json::json!({"directories": []}),
+            serde_json::json!({"directories": [], "duplicates": "reject"}),
+            serde_json::json!({"paths": ["skills/review"], "bundled": {"exclude": []}}),
+            serde_json::json!({"bundled": {"enabled": false}}),
+            serde_json::json!({"bundled": {"include": []}}),
+        ] {
+            validate_config(&config_with_skills(skills.clone()))
+                .unwrap_or_else(|error| panic!("{skills} must be valid: {error}"));
+        }
+
+        // Entries built in Rust bypass serde; validation still names the field.
+        for (entry, field) in [
+            (
+                SkillDirectory::Skill(PathBuf::new()),
+                "skills.directories[1].skill",
+            ),
+            (
+                SkillDirectory::Folder(PathBuf::from("  ")),
+                "skills.directories[1].folder",
+            ),
+        ] {
+            let mut config = typed_config("nvidia.fabric.hermes");
+            config.skills = Some(SkillConfig {
+                directories: Some(vec![SkillDirectory::Folder(PathBuf::from("/ok")), entry]),
+                ..SkillConfig::default()
+            });
+            let (actual_field, reason) =
+                invalid_config_field(validate_config(&config).expect_err("blank path must fail"));
+            assert_eq!(actual_field, field);
+            assert_eq!(reason, "must be a non-empty path");
+        }
+
+        let error = resolve_run_plan_from_config(
+            config_with_skills(serde_json::json!({"duplicates": "reject"})),
+            ResolveContext::new("/tmp/fabric-skills"),
+        )
+        .expect_err("plan resolution validates skills");
+        assert_eq!(invalid_config_field(error).0, "skills.duplicates");
+    }
+
+    #[test]
+    fn structured_skills_resolve_relative_paths_and_reach_the_adapter() {
+        let config = config_with_skills(serde_json::json!({
+            "directories": [
+                {"skill": "skills/review"},
+                {"folder": "./team/../shared-skills"},
+                {"folder": "/sandbox/team-skills"}
+            ],
+            "bundled": {"include": []},
+            "duplicates": "last_wins",
+            "profile": "strict"
+        }));
+        let mut adapter = hermes_with_skills(Some(full_skills_support()));
+        adapter.descriptor.extension_schemas.insert(
+            AdapterExtensionPoint::Skills,
+            serde_json::json!({
+                "type": "object",
+                "properties": {"profile": {"type": "string"}},
+                "additionalProperties": false
+            })
+            .as_object()
+            .expect("skills extension schema")
+            .clone(),
+        );
+        let plan = plan_with(config, adapter, true).expect("supported structured skills");
+        let expected = vec![
+            SkillDirectory::Skill(PathBuf::from("/tmp/fabric-skills/skills/review")),
+            SkillDirectory::Folder(PathBuf::from("/tmp/fabric-skills/team/../shared-skills")),
+            SkillDirectory::Folder(PathBuf::from("/sandbox/team-skills")),
+        ];
+
+        assert_eq!(
+            plan.capability_plan.skill_directories,
+            Some(expected.clone())
+        );
+        assert_eq!(
+            plan.capability_plan.native.skill_directories,
+            Some(expected)
+        );
+        assert_eq!(
+            plan.capability_plan.unsupported,
+            CapabilityTargetPlan::default()
+        );
+        assert!(plan.capability_plan.skill_paths.is_empty());
+        assert_eq!(
+            plan.capability_plan
+                .routes
+                .iter()
+                .map(|route| (route.name.as_str(), route.target))
+                .collect::<Vec<_>>(),
+            vec![
+                ("skills.directories", CapabilityTarget::HarnessNative),
+                ("skills.bundled", CapabilityTarget::HarnessNative),
+                ("skills.duplicates", CapabilityTarget::HarnessNative),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(plan.agent_config.skills).expect("agent skills JSON"),
+            serde_json::json!({
+                "directories": [
+                    {"skill": "/tmp/fabric-skills/skills/review"},
+                    {"folder": "/tmp/fabric-skills/team/../shared-skills"},
+                    {"folder": "/sandbox/team-skills"}
+                ],
+                "bundled": {"enabled": true, "include": []},
+                "duplicates": "last_wins",
+                "extensions": {"profile": "strict"}
+            })
+        );
+    }
+
+    #[test]
+    fn skills_block_reaches_the_adapter_for_each_structured_field_alone() {
+        let support = Some(full_skills_support());
+        for (skills, expected) in [
+            (
+                serde_json::json!({"directories": []}),
+                serde_json::json!({"directories": []}),
+            ),
+            (
+                serde_json::json!({"bundled": {"enabled": false}}),
+                serde_json::json!({"bundled": {"enabled": false}}),
+            ),
+            (
+                serde_json::json!({"directories": [], "duplicates": "reject"}),
+                serde_json::json!({"directories": [], "duplicates": "reject"}),
+            ),
+            (
+                serde_json::json!({"paths": ["skills/review"], "bundled": {"exclude": ["a"]}}),
+                serde_json::json!({
+                    "paths": ["/tmp/fabric-skills/skills/review"],
+                    "bundled": {"enabled": true, "exclude": ["a"]}
+                }),
+            ),
+        ] {
+            let plan = plan_with(
+                config_with_skills(skills.clone()),
+                hermes_with_skills(support.clone()),
+                true,
+            )
+            .unwrap_or_else(|error| panic!("{skills}: {error}"));
+            assert_eq!(
+                serde_json::to_value(plan.agent_config.skills).expect("agent skills JSON"),
+                expected,
+                "{skills}"
+            );
+        }
+
+        // An empty list asks for no external skills: it needs no capability and
+        // is not sent to adapters without directory loading.
+        let mut support = full_skills_support();
+        support.directory_loading = None;
+        for adapter in [hermes_with_skills(Some(support)), hermes_with_skills(None)] {
+            let plan = plan_with(
+                config_with_skills(serde_json::json!({"directories": []})),
+                adapter,
+                true,
+            )
+            .expect("empty directories never fail");
+            assert_eq!(plan.agent_config.skills, None);
+            assert!(plan.capability_plan.routes.is_empty());
+            assert_eq!(plan.capability_plan.skill_directories, Some(Vec::new()));
+            assert_eq!(plan.capability_plan.native.skill_directories, None);
+        }
+    }
+
+    #[test]
+    fn duplicates_are_sent_only_with_directories() {
+        // Descriptors cannot declare a duplicate policy without directory
+        // loading.
+        let path = repository_root().join("adapters/python/hermes/hermes.fabric-adapter.json");
+        let mut descriptor = load_adapter_descriptor(&path).expect("Hermes descriptor");
+        let mut support = full_skills_support();
+        support.directory_loading = None;
+        descriptor.skills = Some(support.clone());
+        let error = validate_adapter_descriptor_shape(&descriptor, &path)
+            .expect_err("duplicates without directory loading");
+        assert!(
+            matches!(
+                &error,
+                FabricError::InvalidAdapterDescriptor { message, .. }
+                    if message == "skills.duplicates requires skills.directory_loading"
+            ),
+            "{error:?}"
+        );
+        support.duplicates = None;
+        descriptor.skills = Some(support);
+        validate_adapter_descriptor_shape(&descriptor, &path)
+            .expect("bundled support alone stays valid");
+
+        // The projection never sends a policy without the entries it governs.
+        let config = config_with_skills(serde_json::json!({
+            "directories": [], "duplicates": "reject"
+        }));
+        let adapter = hermes_with_skills(Some(full_skills_support()));
+        let mut capability_plan = plan_with(config.clone(), adapter.clone(), true)
+            .expect("supported plan")
+            .capability_plan;
+        assert_eq!(
+            capability_plan.native.skill_duplicates,
+            Some(SkillDuplicatePolicy::Reject)
+        );
+        capability_plan.native.skill_directories = None;
+        let projected =
+            project_agent_config(&config, &capability_plan, Some(&adapter.descriptor), None);
+        assert_eq!(projected.skills, None);
+        capability_plan.native.bundled_skills = Some(BundledSkills::default());
+        let projected =
+            project_agent_config(&config, &capability_plan, Some(&adapter.descriptor), None);
+        let skills = projected.skills.expect("bundled skills are sent");
+        assert_eq!((skills.directories, skills.duplicates), (None, None));
+    }
+
+    #[test]
+    fn structured_skills_require_the_matching_descriptor_capability() {
+        let without = |edit: fn(&mut AdapterSkillsSupport)| {
+            let mut support = full_skills_support();
+            edit(&mut support);
+            Some(support)
+        };
+        let cases: Vec<(Value, Option<AdapterSkillsSupport>, &str, &str)> = vec![
+            // Missing blocks.
+            (
+                serde_json::json!({"directories": [{"folder": "/a"}]}),
+                None,
+                "skills.directories",
+                "does not declare `skills.directory_loading` support",
+            ),
+            (
+                serde_json::json!({"directories": [{"folder": "/a"}]}),
+                without(|support| support.directory_loading = None),
+                "skills.directories",
+                "does not declare `skills.directory_loading` support",
+            ),
+            (
+                serde_json::json!({"bundled": {}}),
+                without(|support| support.bundled = None),
+                "skills.bundled",
+                "does not declare `skills.bundled` support",
+            ),
+            (
+                serde_json::json!({"directories": [], "duplicates": "reject"}),
+                without(|support| support.duplicates = None),
+                "skills.duplicates",
+                "does not declare `skills.duplicates` support",
+            ),
+            // Unsupported entry kinds.
+            (
+                serde_json::json!({"directories": [{"folder": "/a"}, {"skill": "/b"}]}),
+                without(|support| {
+                    support
+                        .directory_loading
+                        .as_mut()
+                        .expect("directory loading")
+                        .supported_entries = vec![SkillDirectoryKind::Folder];
+                }),
+                "skills.directories[1].skill",
+                "does not support `skill` entries; supported entries: folder",
+            ),
+            (
+                serde_json::json!({"directories": [{"skill": "/b"}, {"folder": "/a"}]}),
+                without(|support| {
+                    support
+                        .directory_loading
+                        .as_mut()
+                        .expect("directory loading")
+                        .supported_entries = vec![SkillDirectoryKind::Skill];
+                }),
+                "skills.directories[1].folder",
+                "does not support `folder` entries; supported entries: skill",
+            ),
+            // Unsupported bundled operations.
+            (
+                serde_json::json!({"bundled": {}}),
+                without(|support| {
+                    support.bundled.as_mut().expect("bundled").supports_enable = false;
+                }),
+                "skills.bundled",
+                "does not support enabling all bundled skills (`supports_enable`)",
+            ),
+            (
+                serde_json::json!({"bundled": {"enabled": false}}),
+                without(|support| {
+                    support.bundled.as_mut().expect("bundled").supports_disable = false;
+                }),
+                "skills.bundled.enabled",
+                "does not support disabling bundled skills (`supports_disable`)",
+            ),
+            (
+                serde_json::json!({"bundled": {"include": []}}),
+                without(|support| {
+                    support.bundled.as_mut().expect("bundled").supports_include = false;
+                }),
+                "skills.bundled.include",
+                "(`supports_include`)",
+            ),
+            (
+                serde_json::json!({"bundled": {"exclude": []}}),
+                without(|support| {
+                    support.bundled.as_mut().expect("bundled").supports_exclude = false;
+                }),
+                "skills.bundled.exclude",
+                "(`supports_exclude`)",
+            ),
+            // A policy without directory loading, from a descriptor built in
+            // code; loaded descriptors reject this shape.
+            (
+                serde_json::json!({"directories": [], "duplicates": "reject"}),
+                without(|support| support.directory_loading = None),
+                "skills.duplicates",
+                "which `skills.duplicates` requires",
+            ),
+            // Unsupported duplicate policies.
+            (
+                serde_json::json!({"directories": [], "duplicates": "last_wins"}),
+                without(|support| {
+                    support
+                        .duplicates
+                        .as_mut()
+                        .expect("duplicates")
+                        .supported_policies = vec![
+                        SkillDuplicatePolicy::Reject,
+                        SkillDuplicatePolicy::FirstWins,
+                    ];
+                }),
+                "skills.duplicates",
+                "policy `last_wins` is not supported; supported policies: reject, first_wins",
+            ),
+        ];
+        for (skills, support, field, reason) in cases {
+            let config = config_with_skills(skills.clone());
+            let adapter = hermes_with_skills(support);
+            let issues = adapter_config_compatibility_issues(&config, Some(&adapter.descriptor));
+            assert_eq!(issues.len(), 1, "{skills}: {issues:?}");
+            assert_eq!(issues[0].field, field, "{skills}");
+            assert!(issues[0].reason.contains(reason), "{}", issues[0].reason);
+
+            let (actual_field, actual_reason) = compatibility_field(
+                plan_with(config.clone(), adapter.clone(), true)
+                    .expect_err("unsupported skills must fail planning"),
+            );
+            assert_eq!(actual_field, field, "{skills}");
+            assert!(actual_reason.contains(reason), "{actual_reason}");
+
+            // Diagnostic plans keep the unsupported request out of the adapter.
+            let plan = plan_with(config, adapter, false).expect("diagnostic plan");
+            assert!(
+                plan.capability_plan
+                    .routes
+                    .iter()
+                    .any(|route| route.target == CapabilityTarget::Unsupported
+                        && field.starts_with(&route.config_field())),
+                "{skills}: {:?}",
+                plan.capability_plan.routes
+            );
+            assert!(
+                plan.agent_config.skills.as_ref().is_none_or(|skills| {
+                    skills.directories.as_ref().is_none_or(Vec::is_empty)
+                        && skills.bundled.is_none()
+                        && skills.duplicates.is_none()
+                }),
+                "{skills}: {:?}",
+                plan.agent_config.skills
+            );
+        }
+    }
+
+    #[test]
+    fn structured_skills_require_the_adapter_to_accept_skills() {
+        let mut adapter = hermes_with_skills(Some(full_skills_support()));
+        adapter
+            .descriptor
+            .config
+            .accepts
+            .retain(|field| *field != AdapterConfigField::Skills);
+        let config = config_with_skills(serde_json::json!({
+            "directories": [{"skill": "/a"}],
+            "bundled": {},
+            "duplicates": "reject"
+        }));
+        let issues = adapter_config_compatibility_issues(&config, Some(&adapter.descriptor));
+        assert_eq!(
+            issues
+                .iter()
+                .map(|issue| issue.field.as_str())
+                .collect::<Vec<_>>(),
+            vec!["skills.directories", "skills.bundled", "skills.duplicates"]
+        );
+        assert!(
+            issues
+                .iter()
+                .all(|issue| issue.reason.contains("does not declare `skills` support"))
+        );
+        let (field, _) =
+            compatibility_field(plan_with(config, adapter, true).expect_err("must fail"));
+        assert_eq!(field, "skills.directories");
+    }
+
+    #[test]
+    fn paths_only_skills_plan_is_unchanged_by_structured_support() {
+        let without_block = plan_with(
+            typed_config("nvidia.fabric.hermes"),
+            hermes_with_skills(None),
+            true,
+        )
+        .expect("paths-only plan");
+        let with_block = plan_with(
+            typed_config("nvidia.fabric.hermes"),
+            hermes_with_skills(Some(full_skills_support())),
+            true,
+        )
+        .expect("paths-only plan with structured support");
+
+        let expected_capability_plan = serde_json::json!({
+            "tools": {},
+            "tools_configured": false,
+            "skill_paths": ["/tmp/fabric-skills/skills/review"],
+            "native": {
+                "tools_configured": false,
+                "skill_paths": ["/tmp/fabric-skills/skills/review"]
+            },
+            "managed": {"tools_configured": false},
+            "unsupported": {"tools_configured": false},
+            "routes": [{
+                "kind": "skills",
+                "name": "skills",
+                "target": "harness_native",
+                "reason": "selected adapter accepts NeMo Fabric skills config"
+            }]
+        });
+        for plan in [&without_block, &with_block] {
+            assert_eq!(
+                serde_json::to_value(&plan.capability_plan).expect("capability plan JSON"),
+                expected_capability_plan
+            );
+            assert_eq!(
+                serde_json::to_value(&plan.agent_config.skills).expect("agent skills JSON"),
+                serde_json::json!({"paths": ["/tmp/fabric-skills/skills/review"]})
+            );
+            assert_eq!(
+                serde_json::to_value(&plan.config.skills).expect("config skills JSON"),
+                serde_json::json!({"paths": ["skills/review"]})
+            );
+        }
+        assert_eq!(without_block.agent_config, with_block.agent_config);
+        assert_eq!(without_block.capability_plan, with_block.capability_plan);
+
+        // Unsupported paths keep the existing route and field.
+        let mut adapter = hermes_with_skills(None);
+        adapter
+            .descriptor
+            .config
+            .accepts
+            .retain(|field| *field != AdapterConfigField::Skills);
+        let (field, reason) = compatibility_field(
+            plan_with(typed_config("nvidia.fabric.hermes"), adapter, true)
+                .expect_err("paths need skills support"),
+        );
+        assert_eq!(field, "skills");
+        assert!(reason.contains("does not declare native skills support"));
+    }
+
+    fn descriptor_with_skills(skills: Value) -> Value {
+        let path = repository_root().join("adapters/python/hermes/hermes.fabric-adapter.json");
+        let mut descriptor: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("descriptor JSON"))
+                .expect("descriptor value");
+        descriptor["skills"] = skills;
+        descriptor
+    }
+
+    #[test]
+    fn descriptor_skills_block_parses_and_round_trips() {
+        let skills = serde_json::json!({
+            "directory_loading": {
+                "supported_entries": ["folder", "skill"],
+                "skill_file": "SKILL.md",
+                "discovery": {
+                    "traversal": "immediate_children",
+                    "nested_skills": "stop_at_skill",
+                    "depth_limit": {"kind": "fixed", "levels": 1}
+                },
+                "parsing": {
+                    "required_frontmatter_fields": ["description"],
+                    "name_fallback": "none",
+                    "frontmatter_errors": "reject"
+                }
+            },
+            "bundled": {
+                "default": "none",
+                "supports_enable": true,
+                "supports_disable": false,
+                "supports_include": false,
+                "supports_exclude": false
+            },
+            "duplicates": {
+                "supported_policies": ["reject"],
+                "native": "the later root wins",
+                "name_source": "frontmatter",
+                "x_note": "additive"
+            }
+        });
+        let descriptor: AdapterDescriptor =
+            serde_json::from_value(descriptor_with_skills(skills.clone())).expect("descriptor");
+        let support = descriptor.skills.as_ref().expect("skills block");
+        let loading = support
+            .directory_loading
+            .as_ref()
+            .expect("directory loading");
+        assert_eq!(
+            loading.supported_entries,
+            vec![SkillDirectoryKind::Folder, SkillDirectoryKind::Skill]
+        );
+        assert_eq!(
+            loading.discovery.depth_limit,
+            SkillDepthLimit::Fixed { levels: 1 }
+        );
+        assert_eq!(loading.parsing.name_fallback, SkillNameFallback::None);
+        let duplicates = support.duplicates.as_ref().expect("duplicates");
+        assert_eq!(duplicates.name_source, Some(SkillNameSource::Frontmatter));
+        assert_eq!(duplicates.extensions["x_note"], "additive");
+        assert!(!descriptor.extensions.contains_key("skills"));
+        assert_eq!(
+            serde_json::to_value(&descriptor).expect("descriptor JSON")["skills"],
+            skills
+        );
+
+        for depth_limit in [
+            serde_json::json!({"kind": "no_fixed_limit"}),
+            serde_json::json!({"kind": "adapter_defined"}),
+        ] {
+            let mut value = skills.clone();
+            value["directory_loading"]["discovery"]["depth_limit"] = depth_limit.clone();
+            let descriptor: AdapterDescriptor =
+                serde_json::from_value(descriptor_with_skills(value)).expect("depth limit");
+            assert_eq!(
+                serde_json::to_value(descriptor.skills).expect("skills JSON")["directory_loading"]
+                    ["discovery"]["depth_limit"],
+                depth_limit
+            );
+        }
+
+        let only_bundled: AdapterDescriptor = serde_json::from_value(descriptor_with_skills(
+            serde_json::json!({"bundled": skills["bundled"].clone()}),
+        ))
+        .expect("each sub-block is optional");
+        assert!(only_bundled.skills.as_ref().is_some_and(
+            |skills| skills.directory_loading.is_none() && skills.duplicates.is_none()
+        ));
+    }
+
+    #[test]
+    fn descriptor_skills_block_rejects_invalid_capabilities() {
+        let valid = serde_json::to_value(full_skills_support()).expect("support JSON");
+        let edit = |pointer: &str, replacement: Option<Value>| {
+            let mut value = valid.clone();
+            let (parent, key) = pointer.rsplit_once('/').expect("pointer has a parent");
+            let parent = value
+                .pointer_mut(parent)
+                .and_then(Value::as_object_mut)
+                .expect("parent object");
+            match replacement {
+                Some(replacement) => {
+                    parent.insert(key.to_string(), replacement);
+                }
+                None => {
+                    parent.remove(key);
+                }
+            }
+            value
+        };
+        for (skills, expected) in [
+            (
+                edit(
+                    "/directory_loading/supported_entries",
+                    Some(serde_json::json!([])),
+                ),
+                "supported_entries must contain at least one entry kind",
+            ),
+            (
+                edit(
+                    "/directory_loading/supported_entries",
+                    Some(serde_json::json!(["skill", "skill"])),
+                ),
+                "supported_entries must not contain duplicate entry kinds",
+            ),
+            (
+                edit(
+                    "/directory_loading/supported_entries",
+                    Some(serde_json::json!(["file"])),
+                ),
+                "unknown variant `file`",
+            ),
+            (
+                edit("/directory_loading/supported_entries", None),
+                "missing field `supported_entries`",
+            ),
+            (
+                edit("/directory_loading/skill_file", None),
+                "missing field `skill_file`",
+            ),
+            (
+                edit(
+                    "/directory_loading/skill_file",
+                    Some(serde_json::json!("skill.md")),
+                ),
+                "skill_file must be `SKILL.md`, found `skill.md`",
+            ),
+            (
+                edit("/directory_loading/discovery", None),
+                "missing field `discovery`",
+            ),
+            (
+                edit("/directory_loading/parsing", None),
+                "missing field `parsing`",
+            ),
+            (
+                edit("/directory_loading/discovery/depth_limit", None),
+                "missing field `depth_limit`",
+            ),
+            (
+                edit("/directory_loading/discovery/traversal", None),
+                "missing field `traversal`",
+            ),
+            (
+                edit("/directory_loading/discovery/nested_skills", None),
+                "missing field `nested_skills`",
+            ),
+            (
+                edit(
+                    "/directory_loading/discovery/depth_limit",
+                    Some(serde_json::json!({"kind": "fixed", "levels": 0})),
+                ),
+                "depth_limit.levels must be at least 1",
+            ),
+            (
+                edit(
+                    "/directory_loading/discovery/depth_limit",
+                    Some(serde_json::json!({"kind": "fixed"})),
+                ),
+                "missing field `levels`",
+            ),
+            (
+                edit(
+                    "/directory_loading/discovery/depth_limit",
+                    Some(serde_json::json!({"kind": "unlimited"})),
+                ),
+                "unknown variant `unlimited`",
+            ),
+            (
+                edit(
+                    "/directory_loading/discovery/depth_limit",
+                    Some(serde_json::json!({"kind": "no_fixed_limit", "levels": 2})),
+                ),
+                "unknown field `levels`",
+            ),
+            (
+                edit(
+                    "/directory_loading/discovery/depth_limit",
+                    Some(serde_json::json!("no_fixed_limit")),
+                ),
+                "depth_limit must be an object with a `kind`",
+            ),
+            (
+                edit(
+                    "/directory_loading/parsing/required_frontmatter_fields",
+                    None,
+                ),
+                "missing field `required_frontmatter_fields`",
+            ),
+            (
+                edit(
+                    "/directory_loading/parsing/required_frontmatter_fields",
+                    Some(serde_json::json!(["description", "description"])),
+                ),
+                "required_frontmatter_fields must not contain duplicates",
+            ),
+            (
+                edit(
+                    "/directory_loading/parsing/required_frontmatter_fields",
+                    Some(serde_json::json!([" "])),
+                ),
+                "required_frontmatter_fields entries must be non-empty strings",
+            ),
+            (
+                edit("/directory_loading/parsing/name_fallback", None),
+                "missing field `name_fallback`",
+            ),
+            (
+                edit("/directory_loading/parsing/frontmatter_errors", None),
+                "missing field `frontmatter_errors`",
+            ),
+            (edit("/bundled/default", None), "missing field `default`"),
+            (
+                edit("/bundled/supports_include", None),
+                "missing field `supports_include`",
+            ),
+            (
+                edit("/bundled/default", Some(serde_json::json!("on"))),
+                "unknown variant `on`",
+            ),
+            (
+                edit("/duplicates/supported_policies", None),
+                "missing field `supported_policies`",
+            ),
+            (
+                edit(
+                    "/duplicates/supported_policies",
+                    Some(serde_json::json!([])),
+                ),
+                "supported_policies must contain at least one policy",
+            ),
+            (
+                edit(
+                    "/duplicates/supported_policies",
+                    Some(serde_json::json!(["reject", "reject"])),
+                ),
+                "supported_policies must not contain duplicate policies",
+            ),
+            (
+                edit(
+                    "/duplicates/supported_policies",
+                    Some(serde_json::json!(["newest_wins"])),
+                ),
+                "unknown variant `newest_wins`",
+            ),
+            (
+                edit("/duplicates/name_source", Some(serde_json::json!("path"))),
+                "unknown variant `path`",
+            ),
+        ] {
+            let Err(error) =
+                serde_json::from_value::<AdapterDescriptor>(descriptor_with_skills(skills.clone()))
+            else {
+                panic!("invalid skills block must fail: {expected}");
+            };
+            assert!(error.to_string().contains(expected), "{expected}: {error}");
+        }
+
+        // Invalid blocks surface as descriptor load failures.
+        let path = std::env::temp_dir().join(format!(
+            "fabric-skills-{}-{}.fabric-adapter.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&descriptor_with_skills(edit(
+                "/directory_loading/discovery/depth_limit",
+                None,
+            )))
+            .expect("descriptor JSON"),
+        )
+        .expect("write descriptor");
+        let result = load_adapter_descriptor(&path);
+        std::fs::remove_file(&path).expect("remove descriptor");
+        let error = result.expect_err("invalid descriptor must not load");
+        assert!(
+            error.to_string().contains("missing field `depth_limit`"),
+            "{error}"
+        );
     }
 }

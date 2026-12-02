@@ -1,11 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
+import base64
 import json
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from urllib.parse import parse_qs
+from urllib.parse import unquote
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -18,7 +22,9 @@ def mock_api_server(port: int) -> Iterator[str]:
     Context manager for a mock API server.
 
     Use the /_requests endpoint to inspect captured chat-completion payloads after a test action.
-    Use the /_scenario endpoint to configure a status code or ordered tool calls for subsequent requests.
+    Use the /_scenario endpoint to configure a status code, a response delay, or ordered tool calls for subsequent requests.
+    Use the /_chat_authorization_headers endpoint to inspect the Authorization header of each chat-completion request.
+    Use the /_messages_requests endpoint to inspect the path and key headers of each Messages API request.
     Use the /_reset endpoint to clear all retained request and scenario state.
 
     Args:
@@ -33,9 +39,17 @@ def mock_api_server(port: int) -> Iterator[str]:
     def reset_state() -> None:
         app.state.requests = []
         app.state.status_code = 200
+        app.state.delay_seconds = 0.0
+        app.state.response_text = None
+        app.state.chat_authorization_headers = []
+        app.state.messages_requests = []
         app.state.tool_calls = []
         app.state.tool_call_index = 0
         app.state.mcp_authorization_headers = []
+        app.state.oauth2_client = None
+        app.state.oauth2_expires_in = 3600
+        app.state.oauth2_token_requests = []
+        app.state.oauth2_valid_tokens = set()
 
     reset_state()
 
@@ -69,6 +83,8 @@ def mock_api_server(port: int) -> Iterator[str]:
 
         payload = await request.json()
         app.state.status_code = int(payload.get("status_code", 200))
+        app.state.delay_seconds = float(payload.get("delay_seconds", 0.0))
+        app.state.response_text = payload.get("response_text")
         tool_call = payload.get("tool_call")
         app.state.tool_calls = payload.get("tool_calls") or (
             [tool_call] if tool_call is not None else []
@@ -97,9 +113,74 @@ def mock_api_server(port: int) -> Iterator[str]:
         reset_state()
         return {"status": "ok"}
 
+    @app.get("/_chat_authorization_headers")
+    def chat_authorization_headers() -> list[str | None]:
+        return list(app.state.chat_authorization_headers)
+
+    @app.get("/_messages_requests")
+    def messages_requests() -> list[dict[str, str | None]]:
+        return list(app.state.messages_requests)
+
     @app.get("/_mcp_authorization_headers")
     def mcp_authorization_headers() -> list[str | None]:
         return list(app.state.mcp_authorization_headers)
+
+    @app.post("/_oauth2")
+    async def oauth2(request: Request) -> dict[str, object]:
+        """Configure the client credentials the token endpoint accepts.
+
+        ``revoke`` invalidates every issued token, as if each had expired.
+        """
+
+        payload = await request.json()
+        if "client_id" in payload:
+            app.state.oauth2_client = (payload["client_id"], payload["client_secret"])
+        app.state.oauth2_expires_in = payload.get("expires_in", app.state.oauth2_expires_in)
+        if payload.get("revoke"):
+            app.state.oauth2_valid_tokens.clear()
+        return {"status": "ok"}
+
+    @app.get("/_oauth2_token_requests")
+    def oauth2_token_requests() -> list[dict[str, str]]:
+        """GET this to inspect the form fields of each token request."""
+
+        return list(app.state.oauth2_token_requests)
+
+    @app.post("/oauth2/token")
+    async def oauth2_token(request: Request):
+        """Client-credentials token endpoint using client_secret_basic."""
+
+        form = {
+            key: values[0] for key, values in parse_qs((await request.body()).decode()).items()
+        }
+        app.state.oauth2_token_requests.append(form)
+        authorization = request.headers.get("authorization", "")
+        expected = app.state.oauth2_client
+        credentials = None
+        if authorization.startswith("Basic "):
+            client_id, _, secret = (
+                base64.b64decode(authorization.removeprefix("Basic ")).decode().partition(":")
+            )
+            credentials = (unquote(client_id), unquote(secret))
+        if form.get("grant_type") != "client_credentials" or credentials != expected:
+            return JSONResponse(status_code=401, content={"error": "invalid_client"})
+        token = f"sa-token-{len(app.state.oauth2_token_requests)}"
+        app.state.oauth2_valid_tokens.add(token)
+        return {
+            "access_token": token,
+            "token_type": "Bearer",
+            "expires_in": app.state.oauth2_expires_in,
+        }
+
+    @app.post("/mcp-protected")
+    async def mcp_protected(request: Request):
+        """The /mcp server, answering 401 unless it gets a valid issued token."""
+
+        token = request.headers.get("authorization", "").removeprefix("Bearer ")
+        if token not in app.state.oauth2_valid_tokens:
+            app.state.mcp_authorization_headers.append(request.headers.get("authorization"))
+            return Response(status_code=401)
+        return await mcp(request)
 
     @app.post("/mcp")
     async def mcp(request: Request):
@@ -149,18 +230,26 @@ def mock_api_server(port: int) -> Iterator[str]:
     async def chat_completions(request: Request):
         payload = await request.json()
         app.state.requests.append(payload)
-        if app.state.status_code != 200:
+        app.state.chat_authorization_headers.append(
+            request.headers.get("authorization")
+        )
+        # Read the scenario before the delay, so a later /_scenario or /_reset
+        # doesn't change this response.
+        status_code = app.state.status_code
+        tool_call = next_tool_call(payload) if status_code == 200 else None
+        if app.state.delay_seconds:
+            await asyncio.sleep(app.state.delay_seconds)
+        if status_code != 200:
             return JSONResponse(
-                status_code=app.state.status_code,
+                status_code=status_code,
                 content={
                     "error": {
-                        "message": f"configured status {app.state.status_code}",
+                        "message": f"configured status {status_code}",
                         "type": "api_error",
                     }
                 },
             )
 
-        tool_call = next_tool_call(payload)
         if tool_call is not None:
             if payload.get("stream") is True:
                 return StreamingResponse(
@@ -176,7 +265,10 @@ def mock_api_server(port: int) -> Iterator[str]:
             if isinstance(message, dict) and message.get("role") == "user"
         ]
         latest = user_messages[-1].get("content", "") if user_messages else ""
-        content = f"echo user_count={len(user_messages)} latest={latest}"
+        content = (
+            app.state.response_text
+            or f"echo user_count={len(user_messages)} latest={latest}"
+        )
         if payload.get("stream") is True:
             return StreamingResponse(
                 _stream_chat_completion(payload, content),
@@ -226,10 +318,19 @@ def mock_api_server(port: int) -> Iterator[str]:
             events = _responses_text_events(payload, "echo response")
         return StreamingResponse(events, media_type="text/event-stream")
 
+    # Anthropic-compatible gateways serve the Messages API under any path prefix.
     @app.post("/v1/messages")
+    @app.post("/{prefix:path}/v1/messages")
     async def messages(request: Request):
         payload = await request.json()
         app.state.requests.append(payload)
+        app.state.messages_requests.append(
+            {
+                "path": request.url.path,
+                "x-api-key": request.headers.get("x-api-key"),
+                "authorization": request.headers.get("authorization"),
+            }
+        )
         if app.state.status_code != 200:
             return JSONResponse(
                 status_code=app.state.status_code,

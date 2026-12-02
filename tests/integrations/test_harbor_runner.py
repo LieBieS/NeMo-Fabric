@@ -748,6 +748,7 @@ def test_harbor_023_options_schema_and_preflight():
         "fabric_max_turns",
         "fabric_model_api_key_env",
         "fabric_model_base_url",
+        "fabric_model_config",
         "fabric_model_provider",
         "fabric_model_settings",
         "fabric_package",
@@ -885,7 +886,6 @@ def test_root_readme_routes_to_primary_documentation():
     readme = ROOT_README.read_text(encoding="utf-8")
 
     primary_documentation = (
-        "docs/getting-started/install.mdx",
         "docs/getting-started/quickstart.mdx",
         "docs/about-nemo-fabric/overview.mdx",
         "adapters/README.md",
@@ -918,7 +918,7 @@ def test_registered_workflow_options_preserve_selection_and_settings(tmp_path):
         payload.config,
         get_adapter_descriptor("nvidia.fabric.nooa"),
         target_descriptor=get_target_descriptor("nvidia.nooa.coding-agent"),
-    )
+    ).capability_profile
     assert payload.adapter_descriptor_sha256 == profile.descriptor_sha256
     assert agent._capability_profile.mcp and agent._capability_profile.skills
 
@@ -1016,7 +1016,9 @@ async def test_registered_workflow_round_trip_and_target_drift(tmp_path, monkeyp
     config.runtime.artifacts = str(tmp_path / "artifacts")
     config.environment.artifacts = str(tmp_path / "artifacts")
     config.enable_relay(output_dir=tmp_path / "relay")
-    profile = inspect_adapter(config, descriptor, target_descriptor=target)
+    profile = inspect_adapter(
+        config, descriptor, target_descriptor=target
+    ).capability_profile
     payload = FabricRunPayload(
         config=config,
         config_base_dir=str(tmp_path),
@@ -1033,3 +1035,77 @@ async def test_registered_workflow_round_trip_and_target_drift(tmp_path, monkeyp
     target_path.write_text(json.dumps(target))
     with pytest.raises(FabricConfigError, match="descriptor mismatch"):
         await runner.run(payload)
+
+
+@pytest.mark.parametrize(
+    ("options", "error_field"),
+    [
+        ({"fabric_adapter_id": "nvidia.fabric.nooa"}, "workflow"),
+        (
+            {
+                "fabric_adapter_id": "nvidia.fabric.langchain.deepagents",
+                "fabric_harness_settings": {
+                    "deepagents": {"backend": {"type": "local_shell"}}
+                },
+            },
+            "tools",
+        ),
+        (
+            {
+                "fabric_adapter_id": "nvidia.fabric.cline",
+                "model_name": "qualification-model",
+                "fabric_model_provider": "openai",
+                "fabric_model_api_key_env": "MODEL_API_KEY",
+            },
+            r"models\.default\.provider",
+        ),
+    ],
+)
+def test_declared_requirements_fail_during_host_agent_construction(
+    tmp_path, options, error_field
+):
+    from nemo_fabric import FabricConfigError
+    from nemo_fabric.integrations.harbor import FabricAgent
+
+    with pytest.raises(FabricConfigError, match=error_field):
+        FabricAgent(logs_dir=tmp_path, **options)
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"fabric_enabled_tools": []},
+        {"fabric_enabled_tools": ["execute", "read_file"]},
+        {"fabric_blocked_tools": ["execute"]},
+    ],
+)
+def test_host_agent_preserves_intentional_local_shell_policy(tmp_path, policy):
+    from nemo_fabric.integrations.harbor import FabricAgent
+
+    agent = FabricAgent(
+        logs_dir=tmp_path,
+        fabric_adapter_id="nvidia.fabric.langchain.deepagents",
+        fabric_harness_settings={"deepagents": {"backend": {"type": "local_shell"}}},
+        **policy,
+    )
+    config = agent._build_spec("Inspect the workspace.").config
+    if "fabric_enabled_tools" in policy:
+        assert config.tools.enabled == policy["fabric_enabled_tools"]
+    else:
+        assert config.tools.blocked == policy["fabric_blocked_tools"]
+
+
+def test_host_agent_accepts_cline_nvidia_provider(tmp_path):
+    from nemo_fabric.integrations.harbor import FabricAgent
+
+    agent = FabricAgent(
+        logs_dir=tmp_path,
+        fabric_adapter_id="nvidia.fabric.cline",
+        model_name="qualification-model",
+        fabric_model_provider="nvidia",
+        fabric_model_api_key_env="MODEL_API_KEY",
+        fabric_model_base_url="https://models.example/v1",
+    )
+    assert agent._build_spec("Inspect the workspace.").config.models[
+        "default"
+    ].provider == ("nvidia")

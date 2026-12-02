@@ -10,6 +10,7 @@ import json
 import logging
 import threading
 from contextlib import AsyncExitStack
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -19,6 +20,7 @@ from nemo_fabric import (
     Fabric,
     FabricConfig,
     FabricConfigError,
+    FabricError,
     FabricNativeUnavailableError,
     FabricRuntimeError,
     FabricStateError,
@@ -130,6 +132,7 @@ def mock_native_fixture() -> MagicMock:
 
     mock_native.invoke_runtime.side_effect = invoke
     mock_native.stop_runtime.return_value = json.dumps([])
+    mock_native.finalize_run_result.side_effect = lambda result_json, limit: result_json
     return mock_native
 
 
@@ -158,30 +161,241 @@ def _runtime_wrapper(
     )
 
 
+@pytest.mark.parametrize("cancel_invocation", [False, True])
+async def test_stop_settles_an_invocation_when_the_default_executor_is_full(
+    mock_native, cancel_invocation
+):
+    runtime = _runtime_wrapper(mock_native)
+    loop = asyncio.get_running_loop()
+    await asyncio.to_thread(lambda: None)
+    previous = loop._default_executor
+    occupied, release, stopped = threading.Event(), threading.Event(), threading.Event()
+    original_invoke = mock_native.invoke_runtime.side_effect
+
+    def invoke(*args):
+        assert stopped.wait(5)
+        return original_invoke(*args)
+
+    def stop(*args):
+        stopped.set()
+        return json.dumps([])
+
+    mock_native.invoke_runtime.side_effect = invoke
+    mock_native.stop_runtime.side_effect = stop
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        loop.set_default_executor(executor)
+        worker = asyncio.create_task(
+            asyncio.to_thread(lambda: (occupied.set(), release.wait(5)))
+        )
+        invoking = None
+        stopping = None
+        try:
+            async with asyncio.timeout(1):
+                while not occupied.is_set():
+                    await asyncio.sleep(0)
+            invoking = asyncio.create_task(runtime.invoke(input="queued turn"))
+            async with asyncio.timeout(1):
+                while runtime._current_task is not invoking:
+                    await asyncio.sleep(0)
+            if cancel_invocation:
+                invoking.cancel()
+            stopping = asyncio.create_task(runtime.stop())
+            done, _ = await asyncio.wait({stopping}, timeout=0.5)
+            completed_before_release = stopping in done
+        finally:
+            release.set()
+            stopped.set()
+            await worker
+            if invoking is not None:
+                outcome = (await asyncio.gather(invoking, return_exceptions=True))[0]
+            if stopping is not None:
+                await stopping
+            loop.set_default_executor(previous)
+    assert isinstance(outcome, asyncio.CancelledError) == cancel_invocation
+    assert completed_before_release
+    assert runtime.status is RuntimeStatus.STOPPED
+
+
+@pytest.mark.parametrize("invoke_fails", [False, True])
+async def test_one_shot_retains_a_cleanup_runtime_without_exposing_its_handle(
+    native_client, mock_native, invoke_fails
+):
+    handle = _runtime()
+    handle["environment"]["env"] = {"RECOVERY_TEST_SECRET": "private-cleanup-value"}
+    mock_native.start_runtime.return_value = json.dumps(handle)
+    original = FabricRuntimeError(
+        "test invocation failure", stage="invoke", code="test_failure"
+    )
+    if invoke_fails:
+        mock_native.invoke_runtime.side_effect = original
+    mock_native.stop_runtime.side_effect = [
+        FabricRuntimeError(
+            "test cleanup failure", stage="stop", code="cleanup_unconfirmed"
+        ),
+        json.dumps([]),
+    ]
+    with pytest.raises(FabricRuntimeError) as caught:
+        await native_client.run(_config(), input="hello")
+    if invoke_fails:
+        assert caught.value is original
+    cleanup_runtime = caught.value.cleanup_runtime
+    assert isinstance(cleanup_runtime, Runtime)
+    assert cleanup_runtime.handle.runtime_id == "runtime-1"
+    assert "private-cleanup-value" not in repr(caught.value)
+    assert "fabric-runtime-binding-test" not in json.dumps(caught.value.details)
+    await cleanup_runtime.stop()
+    assert cleanup_runtime.status is RuntimeStatus.STOPPED
+    assert mock_native.stop_runtime.call_count == 2
+
+
+@pytest.mark.parametrize("invoke_fails", [False, True])
+async def test_result_storage_failure_preserves_pending_cleanup(
+    native_client, mock_native, invoke_fails
+):
+    if invoke_fails:
+        mock_native.invoke_runtime.side_effect = FabricRuntimeError(
+            "synthetic invoke failure", stage="invoke", code="host_crashed"
+        )
+    mock_native.stop_runtime.side_effect = FabricRuntimeError(
+        "synthetic cleanup failure", stage="stop", code="cleanup_unconfirmed"
+    )
+    method = "_finish_failed_run_result" if invoke_fails else "_save_run_result"
+    getattr(mock_native, method).side_effect = RuntimeError("synthetic storage failure")
+    with pytest.raises(FabricRuntimeError) as caught:
+        await native_client.run(_config(), input="synthetic work")
+    assert caught.value.code == "result_storage_failed"
+    recovery = caught.value.cleanup_runtime
+    assert isinstance(recovery, Runtime)
+    mock_native.stop_runtime.side_effect = None
+    await recovery.stop()
+    assert recovery.status is RuntimeStatus.STOPPED
+
+
+async def test_cancelled_one_shot_retains_a_cleanup_runtime(native_client, mock_native):
+    entered, release = threading.Event(), threading.Event()
+
+    def stop(*args):
+        if mock_native.stop_runtime.call_count == 1:
+            entered.set()
+            assert release.wait(5)
+            raise FabricRuntimeError(
+                "test cleanup failure", stage="stop", code="cleanup_unconfirmed"
+            )
+        return json.dumps([])
+
+    mock_native.stop_runtime.side_effect = stop
+    running = asyncio.create_task(native_client.run(_config(), input="hello"))
+    try:
+        async with asyncio.timeout(2):
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+        running.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await running
+        await caught.value.cleanup_runtime.stop()
+        assert mock_native.stop_runtime.call_count == 2
+    finally:
+        release.set()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_stop_does_not_wait_for_a_saturated_default_executor(mock_native):
+    runtime = _runtime_wrapper(mock_native)
+    loop = asyncio.get_running_loop()
+    await asyncio.to_thread(lambda: None)
+    previous_executor = loop._default_executor
+    entered, release = threading.Event(), threading.Event()
+
+    def occupy_worker():
+        entered.set()
+        release.wait(5)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        loop.set_default_executor(executor)
+        occupied = asyncio.create_task(asyncio.to_thread(occupy_worker))
+        try:
+            async with asyncio.timeout(3):
+                while not entered.is_set():
+                    await asyncio.sleep(0.01)
+            stopping = asyncio.create_task(runtime.stop())
+            try:
+                completed, _ = await asyncio.wait({stopping}, timeout=0.5)
+            finally:
+                release.set()
+                await stopping
+        finally:
+            release.set()
+            await occupied
+            loop.set_default_executor(previous_executor)
+    assert stopping in completed
+    mock_native.stop_runtime.assert_called_once()
+
+
+async def test_remote_one_shot_does_not_write_to_local_result_storage(mock_native):
+    runtime = _runtime()
+    runtime["environment"]["provider"] = "openshell"
+    mock_native.start_runtime.return_value = json.dumps(runtime)
+    result = await runtime_mod._run_native_lifecycle(
+        mock_native, _plan(), {"request_id": "remote-request", "input": "remote work"}
+    )
+    assert result["status"] == "succeeded"
+    mock_native._save_run_result.assert_not_called()
+
+
+async def test_final_save_failure_retains_one_shot_recovery_evidence(mock_native):
+    mock_native._save_run_result.side_effect = RuntimeError("storage unavailable")
+    with pytest.raises(FabricRuntimeError) as caught:
+        await runtime_mod._run_native_lifecycle(
+            mock_native, _plan(), {"request_id": "saved-request", "input": "hello"}
+        )
+    assert caught.value.stage == "result"
+    evidence = caught.value.details["runtime_evidence"]
+    assert evidence["runtime_id"] == "runtime-1"
+    assert evidence["request_id"] == "saved-request"
+    assert evidence["cleanup"] == "completed"
+    assert evidence["partial_result"]["status"] == "succeeded"
+
+
 @pytest.mark.parametrize("stage", ["start", "invoke", "stop"])
 @pytest.mark.parametrize(
-    ("error_type", "expected_code"),
-    [(TimeoutError, "timeout"), (RuntimeError, None)],
+    ("error_type", "native_code", "expected_code"),
+    [
+        (TimeoutError, "native_timeout", "timeout"),
+        (RuntimeError, None, None),
+        (RuntimeError, "adapter_failed", "adapter_failed"),
+    ],
 )
 async def test_deadline_identity_survives_stateful_sdk_boundaries(
-    native_client, mock_native, stage, error_type, expected_code
+    native_client, mock_native, stage, error_type, native_code, expected_code
 ):
+    error = error_type("deadline-looking text")
+    if native_code is not None:
+        error.code = native_code
+    details = {
+        "owner": "fabric_runtime",
+        "timeout_seconds": 300,
+        "cause_code": "host_timeout",
+    }
+    if expected_code == "timeout":
+        error.details = details
     if stage == "start":
-        mock_native.start_runtime.side_effect = error_type("deadline-looking text")
+        mock_native.start_runtime.side_effect = error
         operation = native_client.start_runtime(_config())
     else:
         runtime = await native_client.start_runtime(_config())
         if stage == "invoke":
-            mock_native.invoke_runtime.side_effect = error_type("deadline-looking text")
+            mock_native.invoke_runtime.side_effect = error
             operation = runtime.invoke(input="test")
         else:
-            mock_native.stop_runtime.side_effect = error_type("deadline-looking text")
+            mock_native.stop_runtime.side_effect = error
             operation = runtime.stop()
     with pytest.raises(FabricRuntimeError) as caught:
         await operation
     assert caught.value.stage == stage
     assert caught.value.code == expected_code
-    assert isinstance(caught.value.__cause__, error_type)
+    assert caught.value.__cause__ is error
+    assert caught.value.details == (details if expected_code == "timeout" else {})
     if stage == "invoke":
         await runtime.stop()
 
@@ -205,15 +419,24 @@ async def test_one_shot_deadline_preserves_stage_and_cleanup(
 async def test_one_shot_stop_deadline_has_canonical_result_error(
     native_client, mock_native, structured
 ):
-    mock_native.stop_runtime.side_effect = (
-        FabricRuntimeError("deadline", stage="stop", code="timeout")
+    details = {
+        "owner": "fabric_runtime",
+        "timeout_seconds": 300,
+        "cause_code": "host_timeout",
+    }
+    error = (
+        FabricRuntimeError("deadline", stage="stop", code="timeout", details=details)
         if structured
         else TimeoutError("deadline")
     )
+    error.details = details
+    mock_native.stop_runtime.side_effect = error
     result = await native_client.run(_config(), input="test")
     assert result.status == "failed"
     assert result.error.stage == "stop"
     assert result.error.code == "timeout"
+
+    assert result.error.metadata == details
 
 
 @pytest.mark.parametrize("stage", ["start", "invoke"])
@@ -291,8 +514,41 @@ async def test_runtime_reuses_runtime_and_orders_turns(mock_native: MagicMock):
     assert len(runtime.invocations) == 2
 
 
-async def test_native_invoke_failure_marks_runtime_failed(mock_native: MagicMock):
-    mock_native.invoke_runtime.side_effect = RuntimeError("invoke failed")
+@pytest.mark.parametrize(
+    "code", ["request_conflict", "invocation_pending", "stream_replay_unsupported"]
+)
+@pytest.mark.parametrize("structured", [False, True])
+async def test_request_rejection_keeps_runtime_usable(mock_native, code, structured):
+    error = (
+        FabricRuntimeError("request rejected", stage="invoke", code=code)
+        if structured
+        else RuntimeError("request rejected")
+    )
+    error.code = code
+    invoke = mock_native.invoke_runtime.side_effect
+    mock_native.invoke_runtime.side_effect = error
+    runtime = _runtime_wrapper(mock_native)
+    try:
+        with pytest.raises(FabricRuntimeError) as caught:
+            await runtime.invoke(input="rejected")
+        assert caught.value.code == code
+        assert runtime.status is RuntimeStatus.ACTIVE
+        if structured:
+            assert caught.value is error
+        else:
+            assert caught.value.__cause__ is error
+        mock_native.invoke_runtime.side_effect = invoke
+        fresh = await runtime.invoke(input="fresh")
+        assert fresh.status == "succeeded"
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.parametrize("code", [None, "host_crashed", "result_storage_failed"])
+async def test_native_invoke_failure_marks_runtime_failed(mock_native: MagicMock, code):
+    error = RuntimeError("invoke failed")
+    error.code = code
+    mock_native.invoke_runtime.side_effect = error
     runtime = _runtime_wrapper(mock_native)
 
     with pytest.raises(FabricRuntimeError, match="invoke failed"):
@@ -905,7 +1161,7 @@ async def test_stop_closes_runtime_owned_collector(mock_native: MagicMock):
     mock_collector.aclose.assert_awaited_once()
 
 
-async def test_stop_rejects_in_flight_turn(
+async def test_stop_interrupts_in_flight_turn(
     mock_native: MagicMock,
 ):
     started = threading.Event()
@@ -922,11 +1178,16 @@ async def test_stop_rejects_in_flight_turn(
     turn = asyncio.create_task(runtime.invoke(input="hello"))
     assert await _wait_for(started)
 
-    with pytest.raises(FabricStateError, match="in flight"):
-        await runtime.stop()
+    stop_result = mock_native.stop_runtime.return_value
 
-    release.set()
+    def interrupt(*args):
+        release.set()
+        return stop_result
+
+    mock_native.stop_runtime.side_effect = interrupt
+    await asyncio.wait_for(runtime.stop(), 2)
     await turn
+    assert runtime.status is RuntimeStatus.STOPPED
 
 
 async def test_concurrent_invokes_are_rejected(
@@ -1158,3 +1419,666 @@ async def test_native_unavailable_uses_typed_error(monkeypatch: pytest.MonkeyPat
 
     with pytest.raises(FabricNativeUnavailableError, match="native extension"):
         Fabric().plan(_config())
+
+
+async def test_native_deadline_details_survive_sdk_and_cleanup(
+    native_client, mock_native
+):
+    native_error = TimeoutError("host invocation exceeded 300 seconds")
+    native_error.details = {
+        "owner": "fabric_runtime",
+        "timeout_seconds": 300,
+        "cause_code": "host_timeout",
+    }
+    mock_native.invoke_runtime.side_effect = native_error
+    with pytest.raises(FabricRuntimeError) as caught:
+        await native_client.run(_config(), input="test")
+    for name, value in native_error.details.items():
+        assert caught.value.details[name] == value
+    assert caught.value.details["runtime_evidence"]["runtime_id"] == "runtime-1"
+    assert caught.value.details["runtime_evidence"]["cleanup"] == "completed"
+    assert caught.value.__cause__ is native_error
+    mock_native.stop_runtime.assert_called_once()
+
+
+@pytest.mark.parametrize("state", [RuntimeStatus.ACTIVE, RuntimeStatus.FAILED])
+async def test_runtime_status_reads_owned_state_without_native_work(
+    native_client, mock_native, state
+):
+    runtime = await native_client.start_runtime(_config())
+    runtime._status = state
+    before = list(mock_native.mock_calls)
+    report = await native_client.runtime_status(
+        runtime_id=runtime.runtime_id, agent_name="demo"
+    )
+    assert report.runtime_id == runtime.runtime_id
+    assert report.agent_name == "demo"
+    assert report.status == state
+    assert report.handle.runtime_id == runtime.runtime_id
+    assert report.server_state is None
+    assert mock_native.mock_calls == before
+    with pytest.raises(AttributeError):
+        report.status = "stopped"
+
+
+async def test_runtime_status_does_not_disclose_environment_secrets(
+    native_client, mock_native, tmp_path
+):
+    handle = _runtime()
+    handle["environment"].update(
+        {
+            "env": {"API_KEY": "TEST_ONLY_ENV_SECRET"},
+            "connection": {"token": "TEST_ONLY_CONNECTION_SECRET"},
+            "metadata": {"token": "TEST_ONLY_METADATA_SECRET"},
+        }
+    )
+    workspace = str(tmp_path / "workspace")
+    artifacts = str(tmp_path / "artifacts")
+    handle["environment"]["workspace"] = workspace
+    handle["environment"]["artifacts"] = artifacts
+    handle["service_id"] = "service-1"
+    handle["unknown_token"] = "TEST_ONLY_EXTENSION_SECRET"
+    mock_native.start_runtime.return_value = json.dumps(handle)
+    runtime = await native_client.start_runtime(_config())
+    report = await native_client.runtime_status(
+        runtime_id=runtime.runtime_id, agent_name="demo"
+    )
+    serialized = report.to_mapping()
+    assert "TEST_ONLY_" not in json.dumps(serialized)
+    assert serialized["handle"]["runtime_binding"] == handle["runtime_binding"]
+    assert serialized["handle"]["environment"]["environment_id"] == "environment-1"
+    assert serialized["handle"]["service_id"] == "service-1"
+    assert serialized["handle"]["environment"]["workspace"] == workspace
+    assert serialized["handle"]["environment"]["artifacts"] == artifacts
+    assert runtime.handle.environment["env"]["API_KEY"] == "TEST_ONLY_ENV_SECRET"
+
+
+async def test_runtime_status_is_scoped_to_sdk_owner_agent_and_environment(
+    native_client, mock_native
+):
+    from nemo_fabric import EnvironmentHandle
+
+    runtime = await native_client.start_runtime(_config())
+    environment = EnvironmentHandle.from_mapping(runtime.handle.environment)
+    report = await native_client.runtime_status(
+        runtime_id=runtime.runtime_id, agent_name="demo", environment=environment
+    )
+    assert report.status == "active"
+    for fabric, runtime_id, agent_name, selected_environment in (
+        (Fabric(), runtime.runtime_id, "demo", None),
+        (native_client, "missing", "demo", None),
+        (native_client, runtime.runtime_id, "other", None),
+        (
+            native_client,
+            runtime.runtime_id,
+            "demo",
+            EnvironmentHandle.from_mapping(
+                {**environment.to_mapping(), "environment_id": "different"}
+            ),
+        ),
+    ):
+        with pytest.raises(FabricStateError) as caught:
+            await fabric.runtime_status(
+                runtime_id=runtime_id,
+                agent_name=agent_name,
+                environment=selected_environment,
+            )
+        assert caught.value.code in {"runtime_unavailable", "wrong_agent"}
+    await runtime.stop()
+
+
+async def test_runtime_status_after_stop_has_no_live_handle_and_survives_drop(
+    native_client, mock_native
+):
+    import gc
+    import weakref
+
+    runtime = await native_client.start_runtime(_config())
+    runtime_id = runtime.runtime_id
+    reference = weakref.ref(runtime)
+    await runtime.stop()
+    del runtime
+    # The executor can publish a result before releasing its finished work item.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while reference() is not None and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+        gc.collect()
+    assert reference() is None
+    report = await native_client.runtime_status(
+        runtime_id=runtime_id, agent_name="demo"
+    )
+    assert report.status == "stopped"
+    assert report.handle is None
+
+
+@pytest.mark.parametrize("field", ["runtime_id", "agent_name"])
+@pytest.mark.parametrize("value", [None, "", " ", "\x00", 4])
+async def test_runtime_status_rejects_invalid_targets_before_native_work(
+    native_client, mock_native, field, value
+):
+    arguments = {"runtime_id": "runtime-1", "agent_name": "demo", field: value}
+    before = list(mock_native.mock_calls)
+    with pytest.raises(FabricConfigError):
+        await native_client.runtime_status(**arguments)
+    assert mock_native.mock_calls == before
+
+
+async def test_runtime_status_preserves_live_runtime_after_caller_drops_reference(
+    native_client,
+):
+    import gc
+    import weakref
+
+    runtime = await native_client.start_runtime(_config())
+    runtime_id = runtime.runtime_id
+    reference = weakref.ref(runtime)
+    del runtime
+    gc.collect()
+    report = await native_client.runtime_status(
+        runtime_id=runtime_id, agent_name="demo"
+    )
+    assert report.status == "active"
+    assert reference() is not None
+    await reference().stop()
+
+
+async def test_runtime_status_stopped_records_are_bounded(
+    native_client, mock_native, monkeypatch
+):
+    monkeypatch.setattr(client_mod, "_MAX_RUNTIME_RECORDS", 2)
+    for index in range(3):
+        mock_native.start_runtime.return_value = json.dumps(
+            _runtime(f"runtime-{index}")
+        )
+        runtime = await native_client.start_runtime(_config())
+        await runtime.stop()
+    with pytest.raises(FabricStateError, match="unavailable"):
+        await native_client.runtime_status(runtime_id="runtime-0", agent_name="demo")
+    for runtime_id in ("runtime-1", "runtime-2"):
+        report = await native_client.runtime_status(
+            runtime_id=runtime_id, agent_name="demo"
+        )
+        assert report.status == "stopped"
+        assert report.handle is None
+
+
+@pytest.mark.parametrize("state", ["active", "failed"])
+async def test_runtime_limit_preserves_owners_and_rejects_before_native_work(
+    native_client, mock_native, monkeypatch, state
+):
+    monkeypatch.setattr(client_mod, "_MAX_RUNTIME_RECORDS", 2)
+    runtimes = []
+    for index in range(2):
+        mock_native.start_runtime.return_value = json.dumps(
+            _runtime(f"runtime-{index}")
+        )
+        runtime = await native_client.start_runtime(_config())
+        runtimes.append(runtime)
+        if state == "failed":
+            mock_native.stop_runtime.side_effect = RuntimeError("TEST_ONLY_PRIVATE")
+            with pytest.raises(FabricRuntimeError):
+                await runtime.stop()
+    before = list(mock_native.mock_calls)
+    with pytest.raises(FabricStateError) as caught:
+        await native_client.start_runtime(_config())
+    assert caught.value.code == "runtime_limit_reached"
+    assert caught.value.stage == "start"
+    assert mock_native.mock_calls == before
+    assert "TEST_ONLY_PRIVATE" not in str(caught.value)
+    mock_native.stop_runtime.side_effect = None
+    for runtime in runtimes:
+        report = await native_client.runtime_status(
+            runtime_id=runtime.runtime_id, agent_name="demo"
+        )
+        assert report.status == state
+        await runtime.stop()
+
+
+async def test_runtime_limit_evicts_stopped_records_before_active_and_failed_owners(
+    native_client, mock_native, monkeypatch
+):
+    monkeypatch.setattr(client_mod, "_MAX_RUNTIME_RECORDS", 3)
+    stopped = await native_client.start_runtime(_config())
+    await stopped.stop()
+    mock_native.start_runtime.return_value = json.dumps(_runtime("failed"))
+    failed = await native_client.start_runtime(_config())
+    mock_native.stop_runtime.side_effect = RuntimeError("stop failed")
+    with pytest.raises(FabricRuntimeError):
+        await failed.stop()
+    mock_native.stop_runtime.side_effect = None
+    mock_native.start_runtime.return_value = json.dumps(_runtime("active"))
+    active = await native_client.start_runtime(_config())
+    mock_native.start_runtime.return_value = json.dumps(_runtime("new"))
+    new = await native_client.start_runtime(_config())
+    with pytest.raises(FabricStateError) as caught:
+        await native_client.runtime_status(
+            runtime_id=stopped.runtime_id, agent_name="demo"
+        )
+    assert caught.value.code == "runtime_unavailable"
+    for runtime, status in [(failed, "failed"), (active, "active"), (new, "active")]:
+        report = await native_client.runtime_status(
+            runtime_id=runtime.runtime_id, agent_name="demo"
+        )
+        assert report.status == status
+        await runtime.stop()
+
+
+@pytest.mark.parametrize("failure", ["validation", "planning", "start"])
+async def test_failed_start_releases_runtime_capacity(
+    native_client, mock_native, monkeypatch, failure
+):
+    monkeypatch.setattr(client_mod, "_MAX_RUNTIME_RECORDS", 1)
+    plan = mock_native.plan_config.side_effect
+    if failure == "planning":
+        mock_native.plan_config.side_effect = RuntimeError("planning failed")
+    if failure == "start":
+        mock_native.start_runtime.side_effect = RuntimeError("start failed")
+    with pytest.raises(FabricError):
+        await native_client.start_runtime(
+            _config(), launch_collector=True if failure == "validation" else None
+        )
+    mock_native.plan_config.side_effect = plan
+    mock_native.start_runtime.side_effect = None
+    runtime = await native_client.start_runtime(_config())
+    await runtime.stop()
+
+
+async def test_pending_start_uses_capacity_and_cancellation_releases_the_reservation(
+    native_client, mock_native, monkeypatch
+):
+    monkeypatch.setattr(client_mod, "_MAX_RUNTIME_RECORDS", 1)
+    entered, release = threading.Event(), threading.Event()
+    plan = mock_native.plan_config.side_effect
+
+    def delayed_plan(*arguments):
+        entered.set()
+        assert release.wait(3)
+        return plan(*arguments)
+
+    mock_native.plan_config.side_effect = delayed_plan
+    pending = asyncio.create_task(native_client.start_runtime(_config()))
+    try:
+        assert await _wait_for(entered)
+        with pytest.raises(FabricStateError) as caught:
+            await native_client.start_runtime(_config())
+        assert caught.value.code == "runtime_limit_reached"
+        mock_native.start_runtime.assert_not_called()
+        pending.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+    mock_native.plan_config.side_effect = plan
+    runtime = await native_client.start_runtime(_config())
+    await runtime.stop()
+
+
+async def test_runtime_capacity_is_scoped_to_each_client(native_client, monkeypatch):
+    monkeypatch.setattr(client_mod, "_MAX_RUNTIME_RECORDS", 1)
+    first = await native_client.start_runtime(_config())
+    second = await Fabric().start_runtime(_config())
+    await first.stop()
+    await second.stop()
+
+
+@pytest.mark.parametrize("state", ["active", "failed", "stopped"])
+@pytest.mark.parametrize(
+    "server_state", [None, "running", "stopping", "stopped", "unknown"]
+)
+async def test_runtime_status_output_matches_the_published_schema(
+    native_client, mock_native, runtime_status_validator, state, server_state
+):
+    runtime = await native_client.start_runtime(_config())
+    if state == "failed":
+        mock_native.stop_runtime.side_effect = RuntimeError("stop failed")
+        with pytest.raises(FabricRuntimeError):
+            await runtime.stop()
+        mock_native.stop_runtime.side_effect = None
+    if state == "stopped":
+        await runtime.stop()
+    report = (
+        await native_client.runtime_status(
+            runtime_id=runtime.runtime_id, agent_name="demo"
+        )
+    ).to_mapping()
+    report["server_state"] = server_state
+    runtime_status_validator.validate(report)
+    await runtime.stop()
+
+
+@pytest.mark.parametrize(
+    "field", ["runtime_id", "agent_name", "status", "handle", "server_state"]
+)
+async def test_runtime_status_schema_requires_every_field(
+    native_client, runtime_status_validator, field
+):
+    runtime = await native_client.start_runtime(_config())
+    report = (
+        await native_client.runtime_status(
+            runtime_id=runtime.runtime_id, agent_name="demo"
+        )
+    ).to_mapping()
+    del report[field]
+    assert not runtime_status_validator.is_valid(report)
+    await runtime.stop()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "null_handle",
+        "stopped_handle",
+        "invalid_status",
+        "invalid_server_state",
+        "extra_field",
+        "extra_handle_field",
+        "env",
+        "connection",
+        "metadata",
+    ],
+)
+async def test_runtime_status_schema_rejects_invalid_shapes_and_private_environment_fields(
+    native_client, runtime_status_validator, mutation
+):
+    runtime = await native_client.start_runtime(_config())
+    report = (
+        await native_client.runtime_status(
+            runtime_id=runtime.runtime_id, agent_name="demo"
+        )
+    ).to_mapping()
+    if mutation == "null_handle":
+        report["handle"] = None
+    elif mutation == "stopped_handle":
+        report["status"] = "stopped"
+    elif mutation == "invalid_status":
+        report["status"] = "running"
+    elif mutation == "invalid_server_state":
+        report["server_state"] = "responding"
+    elif mutation == "extra_field":
+        report["private"] = "TEST_ONLY_PRIVATE"
+    elif mutation == "extra_handle_field":
+        report["handle"]["private"] = "TEST_ONLY_PRIVATE"
+    else:
+        report["handle"]["environment"][mutation] = {"private": "TEST_ONLY_PRIVATE"}
+    assert not runtime_status_validator.is_valid(report)
+    await runtime.stop()
+
+
+async def test_runtime_status_stopping_one_runtime_preserves_another(
+    native_client, mock_native
+):
+    original = await native_client.start_runtime(_config())
+    mock_native.start_runtime.return_value = json.dumps(_runtime("runtime-2"))
+    replacement = await native_client.start_runtime(_config())
+    await original.stop()
+    report = await native_client.runtime_status(
+        runtime_id=replacement.runtime_id, agent_name="demo"
+    )
+    assert report.status == "active"
+    await replacement.stop()
+
+
+async def test_runtime_status_after_failed_stop_preserves_failure_without_retry(
+    native_client, mock_native
+):
+    runtime = await native_client.start_runtime(_config())
+    mock_native.stop_runtime.side_effect = RuntimeError("TEST_ONLY_PRIVATE")
+    with pytest.raises(FabricRuntimeError):
+        await runtime.stop()
+    before = list(mock_native.mock_calls)
+    report = await native_client.runtime_status(
+        runtime_id=runtime.runtime_id, agent_name="demo"
+    )
+    assert report.status == "failed"
+    assert report.handle.runtime_id == runtime.runtime_id
+    assert mock_native.mock_calls == before
+    assert "TEST_ONLY_PRIVATE" not in json.dumps(report.to_mapping())
+    mock_native.stop_runtime.side_effect = None
+    await runtime.stop()
+
+
+async def test_runtime_status_cancelled_invocation_releases_live_index(
+    native_client, mock_native
+):
+    import gc
+    import weakref
+
+    entered, release = threading.Event(), threading.Event()
+    invoke = mock_native.invoke_runtime.side_effect
+
+    def wait_then_invoke(*arguments):
+        entered.set()
+        assert release.wait(3)
+        return invoke(*arguments)
+
+    mock_native.invoke_runtime.side_effect = wait_then_invoke
+    runtime = await native_client.start_runtime(_config())
+    reference = weakref.ref(runtime)
+    task = asyncio.create_task(runtime.invoke(input="work"))
+    assert await _wait_for(entered)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert runtime.status == "stopped"
+    report = await native_client.runtime_status(
+        runtime_id=runtime.runtime_id, agent_name="demo"
+    )
+    assert report.status == "stopped"
+    assert report.handle is None
+    assert runtime.runtime_id not in native_client._runtimes
+    del task
+    del runtime
+    # Executor threads can briefly retain completed work after waking the loop.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 2
+    while reference() is not None and loop.time() < deadline:
+        gc.collect()
+        await asyncio.sleep(0.01)
+    assert reference() is None
+
+
+async def test_runtime_status_duplicate_start_preserves_the_original_owner(
+    native_client, mock_native
+):
+    original = await native_client.start_runtime(_config())
+    duplicate = {**_runtime(), "runtime_binding": "replacement-binding"}
+    mock_native.start_runtime.return_value = json.dumps(duplicate)
+    with pytest.raises(FabricStateError) as caught:
+        await native_client.start_runtime(_config())
+    assert caught.value.code == "runtime_id_conflict"
+    mock_native.stop_runtime.assert_not_called()
+    original._status = RuntimeStatus.FAILED
+    report = await native_client.runtime_status(
+        runtime_id=original.runtime_id, agent_name="demo"
+    )
+    assert report.status == "failed"
+    assert report.handle.runtime_binding == original.handle.runtime_binding
+    await original.stop()
+    report = await native_client.runtime_status(
+        runtime_id=original.runtime_id, agent_name="demo"
+    )
+    assert report.status == "stopped"
+    assert report.handle is None
+
+
+async def test_runtime_status_server_collision_preserves_original_state(
+    native_client, mock_native, tmp_path
+):
+    from nemo_fabric.runtime_server.state import RuntimeServer
+
+    host = RuntimeServer(directory=tmp_path, fabric=native_client)
+    request = {
+        "interface_version": 2,
+        "operation": "start",
+        "agent": "demo",
+        "config": _config().to_mapping(),
+    }
+    first = await host.handle(request)
+    assert first["status"] == "succeeded", first
+    original = host.runtimes["runtime-1"].runtime
+    mock_native.start_runtime.return_value = json.dumps(
+        {**_runtime(), "runtime_binding": "replacement-binding"}
+    )
+    duplicate = await host.handle(request)
+    assert duplicate["error"]["code"] == "runtime_id_conflict"
+    original._status = RuntimeStatus.FAILED
+    selected = {
+        "interface_version": 2,
+        "operation": "status",
+        "agent": "demo",
+        "runtime_id": "runtime-1",
+    }
+    failed = await host.handle(selected)
+    assert failed["result"]["status"] == "failed"
+    assert (
+        failed["result"]["handle"]["runtime_binding"]
+        == first["result"]["runtime_binding"]
+    )
+    assert (await host.handle({**selected, "operation": "stop"}))[
+        "status"
+    ] == "succeeded"
+    stopped = await host.handle(selected)
+    assert stopped["result"]["status"] == "stopped"
+    assert stopped["result"]["handle"] is None
+
+
+async def test_runtime_status_duplicate_start_cannot_replace_a_stopped_record(
+    native_client, mock_native
+):
+    runtime = await native_client.start_runtime(_config())
+    await runtime.stop()
+    mock_native.start_runtime.return_value = json.dumps(
+        {**_runtime(), "runtime_binding": "replacement-binding"}
+    )
+    with pytest.raises(FabricStateError) as caught:
+        await native_client.start_runtime(_config())
+    assert caught.value.code == "runtime_id_conflict"
+    report = await native_client.runtime_status(
+        runtime_id=runtime.runtime_id, agent_name="demo"
+    )
+    assert report.status == "stopped"
+    assert report.handle is None
+    mock_native.stop_runtime.assert_called_once()
+
+
+@pytest.mark.parametrize("access", ["attribute", "mapping"])
+async def test_runtime_status_handle_mutation_cannot_change_shared_report(
+    native_client, access
+):
+    runtime = await native_client.start_runtime(_config())
+    report = await native_client.runtime_status(
+        runtime_id=runtime.runtime_id, agent_name="demo"
+    )
+    original = report.to_mapping()
+    snapshot = report.handle if access == "attribute" else report["handle"]
+    snapshot.runtime_id = "other-runtime"
+    snapshot.environment = {"env": {"API_KEY": "TEST_ONLY_MUTATION_SECRET"}}
+    assert report.handle.runtime_id == runtime.runtime_id
+    assert report["handle"].runtime_id == runtime.runtime_id
+    assert report.handle.environment == original["handle"]["environment"]
+    assert report.to_mapping() == original
+    await runtime.stop()
+
+
+async def test_stop_waits_for_invocation_not_the_callers_remaining_work(mock_native):
+    entered, release = threading.Event(), threading.Event()
+    later_work = asyncio.Event()
+    completed = asyncio.Event()
+    invoke = mock_native.invoke_runtime.side_effect
+    stop_result = mock_native.stop_runtime.return_value
+
+    def blocking(*args):
+        entered.set()
+        assert release.wait(5)
+        return invoke(*args)
+
+    def interrupt(*args):
+        release.set()
+        return stop_result
+
+    mock_native.invoke_runtime.side_effect = blocking
+    mock_native.stop_runtime.side_effect = interrupt
+    runtime = _runtime_wrapper(mock_native)
+
+    async def caller():
+        await runtime.invoke(input="hello")
+        completed.set()
+        await later_work.wait()
+
+    task = asyncio.create_task(caller())
+    assert await _wait_for(entered)
+    stopping = asyncio.create_task(runtime.stop())
+    try:
+        await asyncio.wait_for(completed.wait(), 2)
+        await asyncio.wait_for(asyncio.shield(stopping), 0.5)
+        assert not task.done()
+        assert runtime.status is RuntimeStatus.STOPPED
+    finally:
+        release.set()
+        later_work.set()
+        await task
+        await stopping
+
+
+@pytest.mark.parametrize("entry", ["start_runtime", "run", "prepare_service"])
+@pytest.mark.parametrize("cancel_start", [False, True])
+async def test_failed_start_preserves_private_cleanup_runtime(
+    native_client, mock_native, entry, cancel_start
+):
+    entered, release = threading.Event(), threading.Event()
+    handle = _runtime()
+    handle["environment"]["env"] = {"TEST_STARTUP_SECRET": "private-startup-value"}
+
+    def start(*args):
+        entered.set()
+        assert release.wait(5)
+        error = RuntimeError("cleanup unconfirmed")
+        error.code = "cleanup_unconfirmed"
+        error._fabric_cleanup_runtime_handle = handle
+        raise error
+
+    method = "prepare_service" if entry == "prepare_service" else "start_runtime"
+    getattr(mock_native, method).side_effect = start
+    task = asyncio.create_task(getattr(native_client, entry)(_config()))
+    try:
+        async with asyncio.timeout(2):
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+        if cancel_start:
+            task.cancel()
+        release.set()
+        expected = asyncio.CancelledError if cancel_start else FabricRuntimeError
+        with pytest.raises(expected) as caught:
+            await task
+        recovery = caught.value.cleanup_runtime
+        assert isinstance(recovery, Runtime)
+        assert recovery.runtime_id == handle["runtime_id"]
+        assert "private-startup-value" not in repr(caught.value)
+        if isinstance(caught.value, FabricRuntimeError):
+            assert "private-startup-value" not in json.dumps(caught.value.details)
+        await recovery.stop()
+        assert recovery.status is RuntimeStatus.STOPPED
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_failed_result_finalization_retains_runtime_evidence(mock_native):
+    mock_native.invoke_runtime.side_effect = FabricRuntimeError(
+        "synthetic invocation failure", stage="invoke", code="host_crashed"
+    )
+    mock_native._finish_failed_run_result.side_effect = RuntimeError(
+        "synthetic storage failure"
+    )
+    with pytest.raises(FabricRuntimeError) as caught:
+        await runtime_mod._run_native_lifecycle(
+            mock_native, _plan(), {"request_id": "failed-request", "input": "synthetic"}
+        )
+    assert caught.value.code == "result_storage_failed"
+    assert caught.value.stage == "result"
+    assert caught.value.details["runtime_evidence"]["runtime_id"] == "runtime-1"
+    assert caught.value.details["runtime_evidence"]["request_id"] == "failed-request"

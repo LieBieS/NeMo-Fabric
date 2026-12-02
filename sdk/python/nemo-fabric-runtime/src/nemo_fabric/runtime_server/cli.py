@@ -24,6 +24,7 @@ from nemo_fabric.runtime_server.protocol import (
     REQUEST_LIMIT,
     SOCKET_PATH,
     ProtocolError,
+    response_transport_limit,
     decode_json,
     decode_object,
     encode_request,
@@ -60,7 +61,7 @@ def read_input(path: str) -> Any:
                     encoded.extend(chunk)
                 encoded = bytes(encoded)
         else:
-            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
             with os.fdopen(descriptor, "rb") as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise ValueError("expected regular input file")
@@ -89,25 +90,36 @@ def parse_command(arguments: list[str]) -> dict[str, Any]:
         if flag in (
             "--agent",
             "--runtime-id",
+            "--request-id",
             "--config",
+            "--session-ref",
             "--input",
             "--request",
             "--timeout-seconds",
         ):
-            if index + 1 == len(arguments) or arguments[index + 1].startswith("--"):
+            if index + 1 == len(arguments) or (
+                flag != "--request-id" and arguments[index + 1].startswith("--")
+            ):
                 raise ProtocolError()
             flags[flag] = arguments[index + 1]
             index += 2
         else:
             raise ProtocolError()
     required = set()
-    if operation in ("start", "invoke", "stop"):
+    if operation in ("start", "invoke", "stop", "status", "result"):
         required.add("--agent")
-    if operation in ("invoke", "stop"):
+    if operation in ("invoke", "stop", "status", "result"):
         required.add("--runtime-id")
     if operation in CONFIG_OPERATIONS:
-        required.add("--config")
+        config_flags = flags.keys() & {"--config", "--request"}
+        if len(config_flags) != 1:
+            raise ProtocolError()
+        required.update(config_flags)
+    if operation == "result":
+        required.add("--request-id")
     allowed = required.copy()
+    if operation == "start" and "--config" in flags:
+        allowed.add("--session-ref")
     if operation == "check":
         allowed.add("--timeout-seconds")
         if flags.keys() & {"--agent", "--runtime-id"}:
@@ -138,11 +150,24 @@ def parse_command(arguments: list[str]) -> dict[str, Any]:
     for flag in (
         "--agent",
         "--runtime-id",
+        "--request-id",
     ):
         if flag in flags:
             request[flag[2:].replace("-", "_")] = flags[flag]
     if operation in CONFIG_OPERATIONS:
-        request["config"] = read_input(flags["--config"])
+        if "--config" in flags:
+            request["config"] = read_input(flags["--config"])
+        else:
+            payload = read_input(flags["--request"])
+            if (
+                not isinstance(payload, dict)
+                or "config" not in payload
+                or not payload.keys() <= {"config", "session_ref"}
+            ):
+                raise ProtocolError()
+            request.update(payload)
+    if "--session-ref" in flags:
+        request["session_ref"] = read_input(flags["--session-ref"])
     if operation == "invoke":
         flag = next(iter(payload_flags))
         request[flag[2:]] = read_input(flags[flag])
@@ -153,7 +178,13 @@ def parse_command(arguments: list[str]) -> dict[str, Any]:
 def main(arguments: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if arguments is None else arguments
     operation = arguments[0] if arguments and arguments[0] in OPERATIONS else "unknown"
+    response_limit = response_transport_limit()
     try:
+        response_limit = int(
+            os.environ.get("FABRIC_RESPONSE_LIMIT_BYTES", response_limit)
+        )
+        if response_limit <= 0:
+            raise ProtocolError()
         request = parse_command(arguments)
         if transport.fcntl is None:
             raise ProtocolError("platform_unsupported", "transport", unsupported=True)
@@ -163,7 +194,11 @@ def main(arguments: list[str] | None = None) -> int:
             host = RuntimeServer(directory=socket_path.parent)
             asyncio.run(transport.serve(host, socket_path=socket_path))
             return 0
-        response = asyncio.run(transport.client(request, socket_path=socket_path))
+        response = asyncio.run(
+            transport.client(
+                request, socket_path=socket_path, response_limit=response_limit
+            )
+        )
     except Exception as error:
         if operation == "serve":
             print(
@@ -182,6 +217,6 @@ def main(arguments: list[str] | None = None) -> int:
         if not isinstance(error, ProtocolError):
             error = ProtocolError()
         response = envelope(operation, error=error)
-    encoded = encode_response(response)
+    encoded = encode_response(response, limit=response_limit)
     sys.stdout.write(encoded.decode("utf-8"))
     return 0 if decode_object(encoded)["status"] == "succeeded" else 1
